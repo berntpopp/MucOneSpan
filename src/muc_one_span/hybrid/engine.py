@@ -126,6 +126,7 @@ class _Phased:
     split_bases: list[str] = field(default_factory=list)
     leftover: list[SpanRead] = field(default_factory=list)
     located: dict[str, list[str]] = field(default_factory=dict)
+    unresolved_records: list[dict[str, Any]] = field(default_factory=list)
     dropped: list[dict[str, Any]] = field(default_factory=list)
     quality_split: list[dict[str, Any]] = field(default_factory=list)
     excluded: list[dict[str, Any]] = field(default_factory=list)
@@ -238,6 +239,7 @@ def _groups(
     unit_bp: int,
     insertions: KnownEventSites,
     *,
+    repeat_dict: RepeatDictionary | None = None,
     threads: int = 1,
 ) -> _Phased:
     """Split each length peak by linked sites (or its single event).
@@ -277,6 +279,7 @@ def _groups(
             insertions=insertions,
             single_peak_tiers=not two_peaks,
             threads=threads,
+            repeat_dict=repeat_dict,
         )
         sub: list[_Group] | None = None
         if len(model.peaks) < PLOIDY:
@@ -295,6 +298,10 @@ def _groups(
         out.split_bases.append(split.basis)
         if split.candidate is not None and (sub is not None or len(split.groups) == 1):
             out.located.setdefault(split.basis, []).append(located_site(split.candidate, unit_bp))
+            if split.basis in UNCONFIRMED_SPLIT_STATUS:
+                rec = allele_fields.located_site(split.candidate, unit_bp)
+                rec["basis"] = split.basis
+                out.unresolved_records.append(rec)
         if sub is None and len(split.groups) == 1:
             by_length = two_peaks and split.basis in ("none", RUN_MINOR_BASIS)
             out.groups.append(
@@ -398,7 +405,7 @@ def reconstruct_alleles(
         recognise_slippage(model, slippage_spans, h, unit_bp, repeat_dict=rd, backend=backend)
     known = known_event_sites(rd, h)
     warn_blind_templates(known, h)
-    phased = _groups(model, h, rng, backend, unit_bp, known, threads=threads)
+    phased = _groups(model, h, rng, backend, unit_bp, known, repeat_dict=rd, threads=threads)
     groups, split_bases, phase_leftover = phased.groups, phased.split_bases, phased.leftover
     located, quality_dropped = phased.located, phased.dropped
     unresolved = [site for basis in UNCONFIRMED_SPLIT_STATUS for site in located.get(basis, [])]
@@ -565,6 +572,7 @@ def reconstruct_alleles(
         "selection_status": selection,
         "selection_detail": detail,
         "split_bases": split_bases,
+        "unresolved_sites": phased.unresolved_records,
         "quality_associated_sites": quality_dropped,
         "quality_excluded_groups": phased.excluded,
         "dropped_groups": [
