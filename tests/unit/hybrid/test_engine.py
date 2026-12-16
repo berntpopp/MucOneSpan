@@ -250,7 +250,9 @@ def test_read_input_streams_fastq_gzip_and_bam(tmp_path: Path) -> None:
     lines = iter(["@r1", "ACGT", "+", "IIII"])
     with patch("muc_one_span.tools.run_tool_iter", return_value=lines) as tool:
         bam = list(read_input(tmp_path / "a.bam"))
-    tool.assert_called_once_with(["samtools", "fastq", "-F", "0x900", str(tmp_path / "a.bam")])
+    tool.assert_called_once_with(
+        ["samtools", "fastq", "-T", "dx,qs", "-F", "0x900", str(tmp_path / "a.bam")]
+    )
     for got in (
         list(read_input(tmp_path / "a.fastq")),
         list(read_input(tmp_path / "a.fastq.gz")),
