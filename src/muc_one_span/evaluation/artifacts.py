@@ -16,11 +16,11 @@ def discover_input(sample_dir: Path, selected: str | None = None) -> Path:
     """Select an explicit supported input or require exactly one candidate."""
     if selected is not None:
         path = sample_dir / selected
-        if not path.is_file() or not path.name.endswith(INPUT_SUFFIXES):
+        if not path.is_file() or not path.name.lower().endswith(INPUT_SUFFIXES):
             raise ValueError(f"invalid selected input: {path}")
         return path
     paths = sorted(
-        p for p in sample_dir.iterdir() if p.is_file() and p.name.endswith(INPUT_SUFFIXES)
+        p for p in sample_dir.iterdir() if p.is_file() and p.name.lower().endswith(INPUT_SUFFIXES)
     )
     if len(paths) != 1:
         raise ValueError(f"missing or ambiguous input in {sample_dir}: {len(paths)} candidates")
@@ -99,6 +99,11 @@ def _prediction(
                 m.get("vcf_support") is True,
                 m.get("vcf_support_status", "unknown"),
                 read_support["status"],
+                m.get("reading_frame_shift")
+                if isinstance(m.get("reading_frame_shift"), str)
+                else None,
+                m.get("produces_muc1_fs") if isinstance(m.get("produces_muc1_fs"), bool) else None,
+                m.get("mutation_type") if isinstance(m.get("mutation_type"), str) else None,
             )
         )
     from muc_one_span.settings import DEFAULT_SETTINGS
@@ -109,6 +114,7 @@ def _prediction(
     )
     if fixed_count < 0:
         raise ValueError("fixed_repeat_count must be nonnegative")
+    muc1_fs = classification.get("muc1_fs")
     return PredictedAllele(
         name,
         next(iter(records.values())),
@@ -128,6 +134,7 @@ def _prediction(
             "sequence_identity_status", classification.get("sequence_identity_status", "unknown")
         ),
         fixed_count,
+        dict(muc1_fs) if isinstance(muc1_fs, dict) else None,
     )
 
 
@@ -142,6 +149,7 @@ def _statuses_allow_completion(allele: dict[str, Any], classification: dict[str,
     accepted = {
         "phase_status": {
             "phased",
+            "phased_single_event",
             "single_heterozygous_unordered",
             "no_informative_heterozygosity",
         },
@@ -235,6 +243,8 @@ def load_observation(result_dir: Path, run_record: dict[str, Any] | None = None)
         if not observed <= expected:
             raise ValueError("classification/allele identifiers disagree")
         unresolved = expected - observed
+        unresolved_aliases: set[str] = set()
+        resolved_homozygous = alleles.get("homozygous") is True
         for name in sorted(unresolved):
             alias = alleles[name]
             target = alias.get("candidate_duplicate_of")
@@ -244,6 +254,9 @@ def load_observation(result_dir: Path, run_record: dict[str, Any] | None = None)
                 or target not in observed
             ):
                 raise ValueError("classification/allele identifiers disagree")
+            if resolved_homozygous and alias.get("independent_haplotype_evidence") is True:
+                continue
+            unresolved_aliases.add(name)
             warnings += (f"unresolved_allele_alias:{name}:{target}",)
         repeats_path = result_dir / "repeats.json"
         if repeats_path.exists():
@@ -254,7 +267,7 @@ def load_observation(result_dir: Path, run_record: dict[str, Any] | None = None)
             _prediction(result_dir, k, v, alleles[k]) for k, v in sorted(classifications.items())
         )
         status = "completed" if predictions else "insufficient_evidence"
-        if unresolved or any(
+        if unresolved_aliases or any(
             not _statuses_allow_completion(alleles[p.name], classifications[p.name])
             or any(base not in "ACGT" for base in p.sequence)
             for p in predictions

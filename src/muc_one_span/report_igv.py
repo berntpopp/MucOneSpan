@@ -107,7 +107,7 @@ def _validate_vcf_payloads(output_path: Path, configs: list[dict[str, str]]) -> 
         if config["type"] != "variant":
             continue
         path = Path(config["url"])
-        opener = gzip.open if path.suffix == ".gz" else open
+        opener = gzip.open if path.suffix.lower() == ".gz" else open
         with opener(path, "rt", encoding="utf-8") as handle:
             for line in handle:
                 if line.startswith("#CHROM\t"):

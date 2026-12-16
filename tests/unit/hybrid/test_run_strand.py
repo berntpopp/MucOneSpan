@@ -106,3 +106,11 @@ def test_share_lower_bound_is_a_one_sided_likelihood_bound() -> None:
     assert loglik(k / n) - loglik(lo) == pytest.approx(z * z / 2)
     assert share_lower_bound(obs, alpha / 10) < lo < share_lower_bound(obs, 1 / 2) + 1 / n
     assert share_lower_bound([(0.0, 1.0)] * n, alpha) == 0.0
+
+
+def test_loglik_handles_zero_probability_boundaries_without_domain_error() -> None:
+    from muc_one_span.hybrid.run_strand import _loglik
+
+    assert _loglik([(1.0, 0.0)], 0.0) == -math.inf
+    assert _loglik([(0.0, 1.0)], 1.0) == -math.inf
+    assert _loglik([(0.0, 0.0)], 0.5) == -math.inf

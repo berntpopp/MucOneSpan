@@ -261,3 +261,33 @@ def test_case_metrics_legacy_case_needs_config(tmp_path: Path, edlib: object) ->
     ):
         m = case_metrics(case_dir, muconeup_config=config)
     assert m["error_counts"]["all"]["ref_bases"] == len(SRC)
+
+
+def test_anchor_hits_handles_none_and_empty_edlib_locations() -> None:
+    from muc_one_span.benchsim.realism import _anchor_hits
+
+    class _StubEdlib:
+        def __init__(self, responses: list[dict[str, object]]) -> None:
+            self._responses = iter(responses)
+
+        def align(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return next(self._responses)
+
+    # Unresolved locations followed by unresolved path retry -> cleanly returns [].
+    stub_unresolved = _StubEdlib(
+        [
+            {"editDistance": 1, "locations": [(None, -1)]},
+            {"editDistance": 1, "locations": []},
+        ]
+    )
+    assert _anchor_hits(stub_unresolved, "ACGT", "ACGT") == []  # type: ignore[arg-type]
+
+    # Unresolved locations recovered by path retry -> returns resolved interval then stops.
+    stub_recovered = _StubEdlib(
+        [
+            {"editDistance": 0, "locations": [(None, -1)]},
+            {"editDistance": 0, "locations": [(2, 5)]},
+            {"editDistance": -1, "locations": None},
+        ]
+    )
+    assert _anchor_hits(stub_recovered, "ACGT", "TTACGTTT") == [(2, 6)]  # type: ignore[arg-type]

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import edlib
+
 
 def edit_distance(s1: str, s2: str) -> int:
-    """Compute Levenshtein edit distance between two sequences.
+    """Compute Levenshtein edit distance between two sequences using C++ edlib.
 
     Args:
         s1: First sequence.
@@ -13,50 +15,18 @@ def edit_distance(s1: str, s2: str) -> int:
     Returns:
         Minimum number of single-character edits (insert, delete, substitute).
     """
-    return _edit_distance_bitvector(s1, s2)
-
-
-def _edit_distance_bitvector(s1: str, s2: str) -> int:
-    """Compute exact Levenshtein distance with Myers' bit-vector recurrence."""
     if s1 == s2:
         return 0
     if not s1:
         return len(s2)
     if not s2:
         return len(s1)
+    return int(edlib.align(s1, s2, mode="NW", task="distance")["editDistance"])
 
-    # Fewer pattern positions mean smaller integer bit operations. Distance is
-    # symmetric, so the shorter input can always be used as the pattern.
-    if len(s1) > len(s2):
-        s1, s2 = s2, s1
 
-    pattern_masks: dict[str, int] = {}
-    for position, symbol in enumerate(s1):
-        pattern_masks[symbol] = pattern_masks.get(symbol, 0) | (1 << position)
-
-    positive = ~0
-    negative = 0
-    distance = len(s1)
-    final_bit = 1 << (len(s1) - 1)
-
-    for symbol in s2:
-        matches = pattern_masks.get(symbol, 0)
-        vertical = matches | negative
-        horizontal = (((matches & positive) + positive) ^ positive) | matches
-        positive_horizontal = negative | ~(horizontal | positive)
-        negative_horizontal = positive & horizontal
-
-        if positive_horizontal & final_bit:
-            distance += 1
-        elif negative_horizontal & final_bit:
-            distance -= 1
-
-        positive_horizontal = (positive_horizontal << 1) | 1
-        negative_horizontal <<= 1
-        positive = negative_horizontal | ~(vertical | positive_horizontal)
-        negative = positive_horizontal & vertical
-
-    return distance
+def _edit_distance_bitvector(s1: str, s2: str) -> int:
+    """Compatibility alias delegating to the C++ edlib Myers bit-vector engine."""
+    return edit_distance(s1, s2)
 
 
 def characterize_differences(ref: str, query: str) -> list[dict]:

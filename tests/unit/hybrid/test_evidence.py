@@ -309,7 +309,7 @@ def test_event_type_comes_from_the_dictionary_template() -> None:
     x = synth.RD.repeats["X"]
     run_start = x.index("C" * 7)
     assert run == (start + run_start, start + run_start + 8, "C", 1)
-    for name in ("dupA", "insG_pos58", "del18_31", "insCCCC", "delinsAT", "no_such"):
+    for name in ("dupA", "insG", "del18_31", "insCCCC", "delinsAT", "no_such"):
         mutation = {"mutation_name": name, "closest_type": "X"}
         assert homopolymer_event_run(mutation, synth.RD, cons, start, end, S) is None
 
@@ -436,3 +436,20 @@ def test_homopolymer_evidence_counts_a_read_without_its_run_boundary_as_other() 
         n_ref,
         n_merged,
     )
+
+
+def test_event_read_support_short_circuits_without_aligning_when_no_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal alleles with zero mutations must return {} without running global_columns."""
+    from muc_one_span.hybrid import evidence
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("global_columns must not run when mutations_detected is empty")
+
+    monkeypatch.setattr(evidence, "global_columns", fail)
+    wild = synth.allele(["X"] * 10)
+    got = event_read_support(
+        wild, {"mutations_detected": [], "repeats": []}, [(wild, "+")], synth.RD, S
+    )
+    assert got == {}

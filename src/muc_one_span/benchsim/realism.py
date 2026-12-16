@@ -206,7 +206,13 @@ def _anchor_hits(edlib: ModuleType, anchor: str, read: str) -> list[tuple[int, i
         found = edlib.align(anchor, read, mode="HW", task="locations", k=ANCHOR_MAX_EDITS)
         if found["editDistance"] < 0:
             break
-        s, e = found["locations"][0]
+        locs = found.get("locations") or []
+        if not locs or locs[0][0] is None or locs[0][1] is None:
+            found = edlib.align(anchor, read, mode="HW", task="path", k=ANCHOR_MAX_EDITS)
+            locs = found.get("locations") or []
+            if found["editDistance"] < 0 or not locs or locs[0][0] is None or locs[0][1] is None:
+                break
+        s, e = int(locs[0][0]), int(locs[0][1])
         hits.append((s, e + 1))
         read = read[:s] + "N" * (e + 1 - s) + read[e + 1 :]
     return sorted(hits)

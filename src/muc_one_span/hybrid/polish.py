@@ -35,9 +35,10 @@ def draft_consensus(
     members when none are near, which cannot happen since the median member always
     qualifies).
     """
-    median = statistics.median(m.length for m in members)
+    ordered = sorted(members, key=lambda m: (m.name, m.seq))
+    median = statistics.median(m.length for m in ordered)
     tol = max(sample_window_floor_bp, sample_window_frac * median)
-    near = [m for m in members if abs(m.length - median) <= tol] or list(members)
+    near = [m for m in ordered if abs(m.length - median) <= tol] or ordered
     sample = rng.sample(near, min(n_poa, len(near)))
     return backend.consensus([m.seq for m in sample])
 
@@ -55,6 +56,7 @@ def pileup_polish(
     partial: list[str] | None = None,
     *,
     insertion_majority_frac: float,
+    _projections_in: list[tuple[str, Columns, bool]] | None = None,
 ) -> tuple[str, int]:
     """One majority-vote round; each column/insertion slot is voted only by covering reads.
 
@@ -62,24 +64,54 @@ def pileup_polish(
     winning (nonempty) vote exceeds ``insertion_majority_frac`` of the covering votes.
     """
     n = len(cons)
-    col: list[Counter[str | None]] = [Counter() for _ in range(n)]
-    ins: list[Counter[str]] = [Counter() for _ in range(n + 1)]
-    for _read, proj, is_partial in _projections(cons, full, partial or []):
+    col: list[dict[str | None, int]] = [{} for _ in range(n)]
+    ins: dict[int, Counter[str]] = {}
+    projections = (
+        _projections_in if _projections_in is not None else _projections(cons, full, partial or [])
+    )
+    full_count = 0
+    partial_diff = [0] * (n + 2)
+    for _read, proj, is_partial in projections:
+        pcols = proj.cols
         for pos in range(proj.first, proj.last):
-            col[pos][proj.cols[pos]] += 1
-        slots = range(proj.first + 1, proj.last) if is_partial else range(n + 1)
-        for pos in slots:
-            ins[pos][proj.ins.get(pos, "")] += 1
+            c = col[pos]
+            b = pcols[pos]
+            c[b] = c.get(b, 0) + 1
+        if is_partial:
+            if proj.first + 1 < proj.last:
+                partial_diff[proj.first + 1] += 1
+                partial_diff[proj.last] -= 1
+                for pos, seq in proj.ins.items():
+                    if proj.first < pos < proj.last:
+                        ic = ins.get(pos)
+                        if ic is None:
+                            ic = Counter()
+                            ins[pos] = ic
+                        ic[seq] += 1
+        else:
+            full_count += 1
+            for pos, seq in proj.ins.items():
+                ic = ins.get(pos)
+                if ic is None:
+                    ic = Counter()
+                    ins[pos] = ic
+                ic[seq] += 1
     out: list[str] = []
     changes = 0
+    running_partial = 0
     for pos in range(n + 1):
-        if ins[pos]:
-            ins_vote, ins_count = ins[pos].most_common(1)[0]
-            if ins_vote and ins_count > insertion_majority_frac * sum(ins[pos].values()):
+        running_partial += partial_diff[pos]
+        ic = ins.get(pos)
+        if ic:
+            cov = full_count + running_partial
+            ins_vote, ins_count = ic.most_common(1)[0]
+            empty_count = cov - sum(ic.values())
+            if ins_vote and ins_count > empty_count and ins_count > insertion_majority_frac * cov:
                 out.append(ins_vote)
                 changes += 1
         if pos < n:
-            base = col[pos].most_common(1)[0][0] if col[pos] else cons[pos]
+            c = col[pos]
+            base = max(c.items(), key=lambda item: item[1])[0] if c else cons[pos]
             if base != "-":
                 out.append(str(base))
             changes += int(base != cons[pos])
@@ -89,12 +121,14 @@ def pileup_polish(
 def _runs(seq: str, min_len: int) -> list[tuple[int, int, str]]:
     """Homopolymer runs of at least ``min_len`` as (start, end_excl, base)."""
     runs, i = [], 0
-    while i < len(seq):
-        j = i
-        while j < len(seq) and seq[j] == seq[i]:
+    n = len(seq)
+    while i < n:
+        ch = seq[i]
+        j = i + 1
+        while j < n and seq[j] == ch:
             j += 1
         if j - i >= min_len:
-            runs.append((i, j, seq[i]))
+            runs.append((i, j, ch))
         i = j
     return runs
 
@@ -106,10 +140,21 @@ def read_run_length(read: str, t2q: list[int], start: int, end: int, base: str) 
     while a > 0 and read[a - 1] == base:
         a -= 1
     b = max(qe, qs)
-    while b < len(read) and read[b] == base:
+    n_read = len(read)
+    while b < n_read and read[b] == base:
         b += 1
-    seg = "".join(c if c == base else " " for c in read[a:b])
-    return max((len(m) for m in seg.split()), default=0)
+    seg = read[a:b]
+    if seg.strip(base) == "":
+        return len(seg)
+    best = run = 0
+    for ch in seg:
+        if ch == base:
+            run += 1
+            if run > best:
+                best = run
+        else:
+            run = 0
+    return best
 
 
 def run_observation(read: str, proj: Columns, cons: str, start: int, end: int) -> int | None:
@@ -142,34 +187,49 @@ def run_bounded(proj: Columns, cons: str, start: int, end: int) -> bool:
     return not (end < len(cons) and proj.cols[end] != cons[end])
 
 
+def _median_run_length(lengths: list[int], current: int) -> int:
+    """Median run length floored at 1; exact .5 ties preserve/round toward ``current``."""
+    if not lengths:
+        return current
+    ordered = sorted(lengths)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return max(1, ordered[mid])
+    lo, hi = ordered[mid - 1], ordered[mid]
+    half = (lo + hi) // 2
+    if (lo + hi) % 2 == 0 or current <= half:
+        return max(1, half)
+    return max(1, half + 1)
+
+
 def homopolymer_vote(
     cons: str,
     full: list[str],
     partial: list[str] | None = None,
     *,
     min_len: int,
+    _projections_in: list[tuple[str, Columns, bool]] | None = None,
 ) -> tuple[str, int]:
     """Set each run (>= min_len) to the median run length of the reads covering it.
 
     Only reads that cover the run and observe it (``run_observation``) vote; a run
-    with no such read keeps its length.
+    with no such read keeps its length. Exact .5 median ties keep/round toward the
+    current consensus length instead of biasing toward +1 insertions.
     """
     runs = _runs(cons, min_len)
     if not runs or not (full or partial):
         return cons, 0
-    projections = _projections(cons, full, partial or [])
+    projections = (
+        _projections_in if _projections_in is not None else _projections(cons, full, partial or [])
+    )
     out, pos, changes = [], 0, 0
     for start, end, base in runs:
-        observed = [
-            run_observation(r, p, cons, start, end)
+        lengths = [
+            obs
             for r, p, _ in projections
-            if p.covers(start, end)
+            if p.covers(start, end) and (obs := run_observation(r, p, cons, start, end)) is not None
         ]
-        lengths = [k for k in observed if k is not None]
-        # +0.5 before truncating to int is the standard round-half-up rule (a format
-        # definition, not a tunable); the result is floored at 1 base since a run cannot
-        # have zero length once it exists.
-        new_len = max(1, int(statistics.median(lengths) + 0.5)) if lengths else end - start
+        new_len = _median_run_length(lengths, end - start)
         out.append(cons[pos:start])
         out.append(base * new_len)
         changes += int(new_len != end - start)
@@ -178,7 +238,13 @@ def homopolymer_vote(
     return "".join(out), changes
 
 
-def consensus_concordance(cons: str, full: list[str], partial: list[str] | None) -> float:
+def consensus_concordance(
+    cons: str,
+    full: list[str],
+    partial: list[str] | None,
+    *,
+    _projections_in: list[tuple[str, Columns, bool]] | None = None,
+) -> float:
     """Mean per-base concordance between the final consensus and its covering reads.
 
     For every consensus position, this is the fraction of covering reads whose base
@@ -208,12 +274,59 @@ def consensus_concordance(cons: str, full: list[str], partial: list[str] | None)
         return 0.0
     match = [0] * n
     cover = [0] * n
-    for _read, proj, _is_partial in _projections(cons, full, partial or []):
+    projections = (
+        _projections_in if _projections_in is not None else _projections(cons, full, partial or [])
+    )
+    for _read, proj, _is_partial in projections:
+        pcols = proj.cols
         for pos in range(proj.first, proj.last):
             cover[pos] += 1
-            if proj.cols[pos] == cons[pos]:
+            if pcols[pos] == cons[pos]:
                 match[pos] += 1
     return sum(match[i] / cover[i] if cover[i] else 0.0 for i in range(n)) / n
+
+
+def _polish_core(
+    cons: str,
+    full: list[str],
+    partial: list[str] | None,
+    *,
+    rounds: int,
+    hp_vote: bool,
+    insertion_majority_frac: float,
+    hp_min_run: int,
+) -> tuple[str, dict[str, Any], list[tuple[str, Columns, bool]] | None]:
+    partial_list = partial or []
+    info: dict[str, Any] = {"rounds": []}
+    cached: list[tuple[str, Columns, bool]] | None = None
+    for idx in range(rounds):
+        if cached is None:
+            cached = _projections(cons, full, partial_list)
+        cons, changes = pileup_polish(
+            cons,
+            full,
+            partial_list,
+            insertion_majority_frac=insertion_majority_frac,
+            _projections_in=cached,
+        )
+        if changes:
+            cached = None
+        hp = 0
+        if hp_vote:
+            if cached is None:
+                cached = _projections(cons, full, partial_list)
+            cons, hp = homopolymer_vote(
+                cons, full, partial_list, min_len=hp_min_run, _projections_in=cached
+            )
+            if hp:
+                cached = None
+        info["rounds"].append({"changes": changes, "hp_changes": hp})
+        if changes == 0 and hp == 0:
+            # Converged: identical inputs would produce identical zero-change rounds.
+            for _ in range(rounds - idx - 1):
+                info["rounds"].append({"changes": 0, "hp_changes": 0})
+            break
+    return cons, info, cached
 
 
 def polish(
@@ -227,13 +340,37 @@ def polish(
     hp_min_run: int,
 ) -> tuple[str, dict[str, Any]]:
     """Run ``rounds`` pileup rounds, each followed by an optional homopolymer vote."""
-    info: dict[str, Any] = {"rounds": []}
-    for _ in range(rounds):
-        cons, changes = pileup_polish(
-            cons, full, partial, insertion_majority_frac=insertion_majority_frac
-        )
-        hp = 0
-        if hp_vote:
-            cons, hp = homopolymer_vote(cons, full, partial, min_len=hp_min_run)
-        info["rounds"].append({"changes": changes, "hp_changes": hp})
+    cons, info, _cached = _polish_core(
+        cons,
+        full,
+        partial,
+        rounds=rounds,
+        hp_vote=hp_vote,
+        insertion_majority_frac=insertion_majority_frac,
+        hp_min_run=hp_min_run,
+    )
     return cons, info
+
+
+def polish_with_concordance(
+    cons: str,
+    full: list[str],
+    partial: list[str] | None = None,
+    *,
+    rounds: int,
+    hp_vote: bool,
+    insertion_majority_frac: float,
+    hp_min_run: int,
+) -> tuple[str, dict[str, Any], float]:
+    """Polish ``cons`` and compute ``consensus_concordance`` reusing converged projections."""
+    cons, info, cached = _polish_core(
+        cons,
+        full,
+        partial,
+        rounds=rounds,
+        hp_vote=hp_vote,
+        insertion_majority_frac=insertion_majority_frac,
+        hp_min_run=hp_min_run,
+    )
+    concordance = consensus_concordance(cons, full, partial, _projections_in=cached)
+    return cons, info, concordance

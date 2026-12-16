@@ -231,7 +231,7 @@ def _run_hybrid(
 
     report_igv = settings.run.report_igv != "off"
     igv = report_igv or settings.run.igv_session
-    tools = ["samtools"] if Path(input_path).suffix == ".bam" else []
+    tools = ["samtools"] if Path(input_path).suffix.lower() == ".bam" else []
     if igv:
         tools = list(dict.fromkeys([*tools, *HYBRID_IGV_TOOLS]))
     if report_igv:

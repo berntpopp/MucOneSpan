@@ -10,24 +10,21 @@ reads, so the view would no longer match the evidence behind the call.
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
+from muc_one_span.evaluation.truth import fasta_records
 from muc_one_span.hybrid.igv_tracks import REFERENCE_PREFIX
 from muc_one_span.hybrid.reads_io import read_input
 from muc_one_span.mapping import map_reads
 from muc_one_span.tools import run_tool
 
 
-def _fasta_records(path: Path) -> dict[str, str]:
-    records: dict[str, list[str]] = {}
-    name = ""
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith(">"):
-            name = line[1:].split()[0]
-            records[name] = []
-        elif line:
-            records[name].append(line.strip())
-    return {key: "".join(parts) for key, parts in records.items()}
+def _remaining(deadline: float, stage: str) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError(f"IGV alignment timed out before {stage}")
+    return left
 
 
 def align_assigned_reads(
@@ -45,38 +42,63 @@ def align_assigned_reads(
     ``read_names`` maps an allele (``allele_1``) to read names; its contig in
     ``reference`` is ``hybrid_<allele>``. Writes ``out_dir/<allele>/`` intermediates
     and ``out_dir/mapping.bam`` (sorted, indexed), indexes ``reference`` (``.fai``) for
-    IGV Desktop, and removes the per-allele intermediates once merged.
+    IGV Desktop, and removes the per-allele intermediates once merged or on failure.
     """
-    contigs = _fasta_records(reference)
-    owner = {name: allele for allele, names in read_names.items() for name in names}
-    handles = {}
-    try:
-        for allele in read_names:
-            (out_dir / allele).mkdir(parents=True, exist_ok=True)
-            handles[allele] = (out_dir / allele / "reads.fastq").open("w", encoding="utf-8")
-        for rec in read_input(input_path):
-            if rec.name in owner:
-                handles[owner[rec.name]].write(f"@{rec.name}\n{rec.seq}\n+\n{rec.qual}\n")
-    finally:
-        for handle in handles.values():
-            handle.close()
-    bams = []
+    deadline = time.monotonic() + timeout
+    contigs = fasta_records(reference)
+    owners: dict[str, list[str]] = {}
     for allele in sorted(read_names):
-        reads = out_dir / allele / "reads.fastq"
-        if not read_names[allele] or reads.stat().st_size == 0:
-            continue
-        contig = f"{REFERENCE_PREFIX}{allele}"
-        single = out_dir / allele / "reference.fa"
-        single.write_text(f">{contig}\n{contigs[contig]}\n", encoding="utf-8")
-        bams.append(
-            map_reads(reads, single, out_dir / allele, threads, preset=preset, timeout=timeout)
+        for name in dict.fromkeys(read_names[allele]):
+            owners.setdefault(name, []).append(allele)
+    try:
+        handles = {}
+        try:
+            for allele in read_names:
+                (out_dir / allele).mkdir(parents=True, exist_ok=True)
+                handles[allele] = (out_dir / allele / "reads.fastq").open("w", encoding="utf-8")
+            for rec in read_input(input_path, timeout=_remaining(deadline, "reading input")):
+                target_alleles = owners.get(rec.name)
+                if target_alleles:
+                    record = f"@{rec.name}\n{rec.seq}\n+\n{rec.qual}\n"
+                    for allele in target_alleles:
+                        handles[allele].write(record)
+        finally:
+            for handle in handles.values():
+                handle.close()
+        bams = []
+        for allele in sorted(read_names):
+            reads = out_dir / allele / "reads.fastq"
+            if not read_names[allele] or reads.stat().st_size == 0:
+                continue
+            contig = f"{REFERENCE_PREFIX}{allele}"
+            single = out_dir / allele / "reference.fa"
+            single.write_text(f">{contig}\n{contigs[contig]}\n", encoding="utf-8")
+            bams.append(
+                map_reads(
+                    reads,
+                    single,
+                    out_dir / allele,
+                    threads,
+                    preset=preset,
+                    timeout=_remaining(deadline, f"mapping {allele}"),
+                )
+            )
+        if not bams:
+            raise ValueError("IGV report: no assigned reads to display")
+        merged = out_dir / "mapping.bam"
+        run_tool(
+            ["samtools", "merge", "-f", "-o", str(merged), *map(str, bams)],
+            timeout=_remaining(deadline, "merging BAMs"),
         )
-    if not bams:
-        raise ValueError("IGV report: no assigned reads to display")
-    merged = out_dir / "mapping.bam"
-    run_tool(["samtools", "merge", "-f", "-o", str(merged), *map(str, bams)], timeout=timeout)
-    run_tool(["samtools", "index", str(merged)], timeout=timeout)
-    run_tool(["samtools", "faidx", str(reference)], timeout=timeout)
-    for allele in read_names:
-        shutil.rmtree(out_dir / allele, ignore_errors=True)
-    return merged
+        run_tool(
+            ["samtools", "index", str(merged)],
+            timeout=_remaining(deadline, "indexing BAM"),
+        )
+        run_tool(
+            ["samtools", "faidx", str(reference)],
+            timeout=_remaining(deadline, "indexing reference"),
+        )
+        return merged
+    finally:
+        for allele in read_names:
+            shutil.rmtree(out_dir / allele, ignore_errors=True)

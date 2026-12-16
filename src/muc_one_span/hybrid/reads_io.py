@@ -56,15 +56,16 @@ def _excerpt(line: str) -> str:
     return line.strip()[:ERROR_EXCERPT_CHARS]
 
 
-def read_input(path: Path) -> Iterator[ReadRecord]:
+def read_input(path: Path, *, timeout: float | None = None) -> Iterator[ReadRecord]:
     """Stream FASTQ(.gz) records, or the primary reads of a BAM via ``samtools fastq``."""
-    if path.suffix == ".bam":
+    suffix = path.suffix.lower()
+    if suffix == ".bam":
         from muc_one_span.tools import run_tool_iter
 
-        yield from parse_fastq(
-            run_tool_iter(["samtools", "fastq", "-F", NON_PRIMARY_FLAGS, str(path)])
-        )
-    elif path.suffix == ".gz":
+        cmd = ["samtools", "fastq", "-F", NON_PRIMARY_FLAGS, str(path)]
+        lines = run_tool_iter(cmd) if timeout is None else run_tool_iter(cmd, timeout=timeout)
+        yield from parse_fastq(lines)
+    elif suffix == ".gz":
         with gzip.open(path, "rt") as handle:
             yield from parse_fastq(handle)
     else:

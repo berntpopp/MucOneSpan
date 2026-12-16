@@ -244,3 +244,24 @@ def test_single_event_floor_below_het_af_min_names_both_keys() -> None:
     with pytest.raises(ValueError, match=r"phase_single_event_min_share.*het_af_min"):
         HybridSettings(het_af_min=0.45)
     assert HybridSettings(het_af_min=0.45, phase_single_event_min_share=0.45).het_af_min == 0.45
+
+
+def test_run_minor_compares_unrounded_bounds_against_in_run_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lower raw CLEAN bound (0.2002) must not overwrite a higher IN_RUN bound (0.2004)."""
+    site = ("run", 10)
+    meta = {site: ("C", 7)}
+    clean = [{site: 7}] * 40 + [{site: 8}] * 10
+    impure = [{} for _ in range(50)]
+    strands = ["+"] * 50
+    s = dataclasses.replace(S, phase_run_minor_scope="all", phase_run_minor_min_share=0.2)
+    in_run_entry = run_minor._entry(site, 7, 6, (10, 50), (0.25, 0.2004), run_minor.IN_RUN)
+    monkeypatch.setattr(run_minor, "_in_run_sites", lambda *a, **kw: {site: (0.2004, in_run_entry)})
+    monkeypatch.setattr(run_minor, "_test", lambda *a, **kw: (0.25, 0.2002))
+    got = run_minor_sites(clean, strands, meta, s, KNOWN, impure=impure)
+    assert len(got) == 1 and got[0]["observation"] == run_minor.IN_RUN
+
+    monkeypatch.setattr(run_minor, "_test", lambda *a, **kw: (0.25, 0.2008))
+    got_better = run_minor_sites(clean, strands, meta, s, KNOWN, impure=impure)
+    assert len(got_better) == 1 and got_better[0]["observation"] == run_minor.CLEAN

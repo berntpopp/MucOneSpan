@@ -284,3 +284,25 @@ def test_homopolymer_vote_ignores_reads_that_interrupt_a_merged_draft_run() -> N
     assert voted == draft and changes == 0
     polished, _info = polish(draft, reads, **POLISH)
     assert polished == truth
+
+
+def test_homopolymer_vote_exact_half_tie_preserves_current_length() -> None:
+    """A 50/50 split of C7 and C8 reads (median 7.5) must not bias upward to C8."""
+    c7 = "GATTACA" + "C" * 7 + "GATTACA"
+    c8 = "GATTACA" + "C" * 8 + "GATTACA"
+    reads = [c7] * 4 + [c8] * 4
+    voted_c7, changes_c7 = homopolymer_vote(c7, reads, min_len=4)
+    assert voted_c7 == c7 and changes_c7 == 0
+    voted_c8, changes_c8 = homopolymer_vote(c8, reads, min_len=4)
+    assert voted_c8 == c8 and changes_c8 == 0
+
+
+def test_polish_with_concordance_matches_polish_and_consensus_concordance() -> None:
+    from muc_one_span.hybrid.polish import polish_with_concordance
+
+    members = _members(DUPC_ALLELE, 20, 21)
+    seqs = [m.seq for m in members]
+    cons1, info1 = polish(DUPC_ALLELE, seqs, **POLISH)
+    conc1 = consensus_concordance(cons1, seqs, None)
+    cons2, info2, conc2 = polish_with_concordance(DUPC_ALLELE, seqs, **POLISH)
+    assert cons2 == cons1 and info2 == info1 and conc2 == pytest.approx(conc1)

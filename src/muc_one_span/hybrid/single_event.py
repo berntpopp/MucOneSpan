@@ -50,11 +50,12 @@ from muc_one_span.hybrid.phase_sites import (
     Meta,
     Site,
     events,
-    features,
     modal_meta,
+    selected_features,
     site_counts,
     top_site,
 )
+from muc_one_span.hybrid.polish import _runs
 from muc_one_span.hybrid.run_minor import length_aware_share_bound
 from muc_one_span.hybrid.run_strand import (
     ShiftProfile,
@@ -203,16 +204,21 @@ def split_single_event(
     mode = settings.phase_single_event_split
     if mode == "off" or res.basis != UNCONFIRMED or not res.sites:
         return None
-    feats, meta = features(cons, [m.seq for m in members], settings)
-    if len(events(res.sites, meta)) != 1:
-        return None
     if mode == "indel" and not any(is_indel(site) for site in res.sites):
         return None
+    runs = _runs(cons, settings.phase_run_min_len)
+    meta: Meta = {("run", s): (b, e - s) for s, e, b in runs}
+    if len(events(res.sites, meta)) != 1:
+        return None
+    ordered = sorted(members, key=lambda m: (m.name, m.seq))
     site = top_site(res.sites)
-    strands = [m.strand for m in members]
-    modal = modal_meta(site_counts(feats), meta)
+    wanted = set(meta) if site["site"][0] == "run" else {site["site"]}
+    feats = selected_features(cons, [m.seq for m in ordered], wanted, settings)
+    strands = [m.strand for m in ordered]
     profiles = (
-        _run_classifier(feats, strands, modal, site, settings) if site["site"][0] == "run" else None
+        _run_classifier(feats, strands, modal_meta(site_counts(feats), meta), site, settings)
+        if site["site"][0] == "run"
+        else None
     )
     floor = settings.phase_single_event_min_share
     if min(_share_bounds(feats, strands, site, profiles, settings)) < floor:
@@ -228,9 +234,9 @@ def split_single_event(
         return None
     groups: list[list[SpanRead]] = [[], []]
     unassigned: list[SpanRead] = []
-    for m, f in zip(members, feats, strict=True):
+    for m, f in zip(ordered, feats, strict=True):
         allele = _allele(f, m.strand, site, profiles)
         (unassigned if allele is None else groups[allele]).append(m)
-    if min(len(g) for g in groups) < settings.het_min_group * len(members):
+    if min(len(g) for g in groups) < settings.het_min_group * len(ordered):
         return None
     return PhaseResult(groups, SINGLE_EVENT, res.sites, candidate=site, unassigned=unassigned)

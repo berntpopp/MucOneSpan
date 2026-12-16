@@ -35,15 +35,21 @@ from __future__ import annotations
 
 import math
 import random
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Sequence
 from typing import Any
 
 from muc_one_span.config import RepeatDictionary
 from muc_one_span.hybrid.align import Columns, edit_distance, global_columns
 from muc_one_span.hybrid.polish import _runs, polish, run_observation
+from muc_one_span.hybrid.stutter import (
+    MIN_RUN,
+    allele_profiles,
+    allele_profiles_from_counts,
+    class_counts,
+)
 from muc_one_span.hybrid.stutter import STRANDS as STRANDS
 from muc_one_span.hybrid.stutter import Profile as Profile
-from muc_one_span.hybrid.stutter import allele_profiles, class_counts
 from muc_one_span.hybrid.stutter import shift as _shift
 from muc_one_span.hybrid.stutter import smooth as _smooth
 from muc_one_span.settings import HybridSettings
@@ -198,27 +204,20 @@ def hp_status(
     return "supported"
 
 
-def event_allele_fraction(obs: list[tuple[float, float]]) -> float:
-    """Maximum-likelihood weight of the event allele in an event/no-event read mixture.
-
-    Each observation is ``(p_event, p_no_event)``: the probability of one read's
-    observation under each allele. The weight ``f`` maximises
-    ``sum(log(f * p_event + (1 - f) * p_no_event))`` on ``[0, 1]``. That log-likelihood
-    is concave, so its slope decreases in ``f`` and bisection on the slope's sign finds
-    the maximum; the loop ends when the float interval cannot shrink any further (no
-    tolerance tunable). No informative observation returns 0.0 (fail closed).
-    """
+def event_allele_fraction_weighted(buckets: Sequence[tuple[tuple[float, float], int]]) -> float:
+    """Maximum-likelihood event weight over weighted unique ``((p1, p0), count)`` buckets."""
 
     def slope(f: float) -> float:
         total = 0.0
-        for p1, p0 in obs:
-            den = f * p1 + (1 - f) * p0
+        one_minus_f = 1.0 - f
+        for (p1, p0), w in buckets:
+            den = f * p1 + one_minus_f * p0
             if den <= 0:  # a read impossible at f (e.g. a column allele at f = 0 or 1)
                 return math.inf if p1 > p0 else -math.inf
-            total += (p1 - p0) / den
+            total += w * (p1 - p0) / den
         return total
 
-    if not obs or slope(0.0) <= 0:
+    if not buckets or slope(0.0) <= 0:
         return 0.0
     if slope(1.0) >= 0:
         return 1.0
@@ -231,6 +230,21 @@ def event_allele_fraction(obs: list[tuple[float, float]]) -> float:
             lo = mid
         else:
             hi = mid
+
+
+def event_allele_fraction(obs: list[tuple[float, float]]) -> float:
+    """Maximum-likelihood weight of the event allele in an event/no-event read mixture.
+
+    Each observation is ``(p_event, p_no_event)``: the probability of one read's
+    observation under each allele. The weight ``f`` maximises
+    ``sum(log(f * p_event + (1 - f) * p_no_event))`` on ``[0, 1]``. That log-likelihood
+    is concave, so its slope decreases in ``f`` and bisection on the slope's sign finds
+    the maximum; the loop ends when the float interval cannot shrink any further (no
+    tolerance tunable). No informative observation returns 0.0 (fail closed).
+    """
+    if not obs:
+        return 0.0
+    return event_allele_fraction_weighted(list(Counter(obs).items()))
 
 
 def competition_status(n: int, alt: int, ref: int, s: HybridSettings) -> str:
@@ -269,23 +283,20 @@ def _mixture_obs(
     return out
 
 
-def _homopolymer_support(
-    cons: str,
-    reads: list[tuple[str, str, Columns]],
+def _homopolymer_support_from_obs(
+    n: int,
+    obs: list[tuple[str, int]],
+    event: Profile,
+    no_event: Profile,
     run: tuple[int, int, str, int],
     s: HybridSettings,
 ) -> dict[str, Any]:
     start, end, _base, shift = run
     length = end - start
-    observed = [(st, run_observation(seq, p, cons, start, end)) for seq, st, p in reads]
-    obs = [(st, k) for st, k in observed if k is not None]
-    # Each allele is convolved with the stutter of its own run length (Task 15f).
-    event, no_event = allele_profiles(cons, reads, run, {st for st, _ in obs}, s)
 
     def is_alt(k: int) -> bool:
         return k >= length if shift > 0 else k <= length
 
-    n = len(reads)
     alt = sum(1 for _, k in obs if is_alt(k))
     strands = sorted({*STRANDS, *(st for st, _ in obs)})
     strand_obs = {st: [o for o in obs if o[0] == st] for st in strands}
@@ -313,6 +324,23 @@ def _homopolymer_support(
     }
 
 
+def _homopolymer_support(
+    cons: str,
+    reads: list[tuple[str, str, Columns]],
+    run: tuple[int, int, str, int],
+    s: HybridSettings,
+) -> dict[str, Any]:
+    start, end, _base, _shift = run
+    obs = [
+        (st, k)
+        for seq, st, p in reads
+        if (k := run_observation(seq, p, cons, start, end)) is not None
+    ]
+    # Each allele is convolved with the stutter of its own run length (Task 15f).
+    event, no_event = allele_profiles(cons, reads, run, {st for st, _ in obs}, s)
+    return _homopolymer_support_from_obs(len(reads), obs, event, no_event, run, s)
+
+
 def _favours(piece: str, event: str, alternatives: list[str]) -> int:
     """+1 when the read piece is closer to the event allele than to every alternative,
     -1 when an alternative is closer, 0 for a tie (a tie is never support)."""
@@ -332,9 +360,9 @@ def _pileup_consensus(template: str, pieces: list[str], s: HybridSettings) -> st
     )[0]
 
 
-def _competition_support(
+def _competition_support_from_pieces(
     cons: str,
-    reads: list[tuple[str, str, Columns]],
+    pieces: list[tuple[str, str]],
     start: int,
     end: int,
     parent: str,
@@ -344,7 +372,6 @@ def _competition_support(
     lo, hi = max(0, start - context_bp), min(len(cons), end + context_bp)
     event = cons[lo:hi]
     no_event = cons[lo:start] + parent + cons[end:hi]
-    pieces = [(seq[proj.t2q[lo] : proj.t2q[hi]], strand) for seq, strand, proj in reads]
     # Best read-derived alternative: the pileup/homopolymer-vote consensus (the polish
     # stage's own rules and settings) of the reads that do not favour the event over
     # the no-event allele. It is the allele those reads carry even when the consensus
@@ -353,8 +380,8 @@ def _competition_support(
     rest = [piece for (piece, _), vote in zip(pieces, first, strict=True) if vote <= 0 and piece]
     if len(rest) > s.polish_max_reads:
         # Bounded like the allele polish (a fresh seeded sample per event, so the result
-        # does not depend on the order in which events are scored).
-        rest = random.Random(s.seed).sample(rest, s.polish_max_reads)
+        # does not depend on the order in which events are scored; sorted for order invariance).
+        rest = random.Random(s.seed).sample(sorted(rest), s.polish_max_reads)
     derived = _pileup_consensus(event, rest, s) if rest else event
     alternatives = [no_event] + ([derived] if derived not in (event, no_event) else [])
     alt = ref = other = 0
@@ -377,6 +404,20 @@ def _competition_support(
         "strand_alt_frac": _strand_fracs(per_strand),
         "status": competition_status(n, alt, ref, s),
     }
+
+
+def _competition_support(
+    cons: str,
+    reads: list[tuple[str, str, Columns]],
+    start: int,
+    end: int,
+    parent: str,
+    context_bp: int,
+    s: HybridSettings,
+) -> dict[str, Any]:
+    lo, hi = max(0, start - context_bp), min(len(cons), end + context_bp)
+    pieces = [(seq[proj.t2q[lo] : proj.t2q[hi]], strand) for seq, strand, proj in reads]
+    return _competition_support_from_pieces(cons, pieces, start, end, parent, context_bp, s)
 
 
 def _not_localized() -> dict[str, Any]:
@@ -403,14 +444,18 @@ def event_read_support(
     """Read-level support per detected mutation (keyed by its index in the classification).
 
     ``reads`` are (sequence, strand) pairs of spanning reads assigned to this allele,
-    already oriented to the consensus.
+    already oriented to the consensus. Streams ``global_columns`` one read at a time so
+    peak memory stays O(1) per read instead of holding every projected ``Columns`` list.
     """
+    mutations = classification.get("mutations_detected", [])
+    if not mutations:
+        return {}
     repeats = {r.get("index"): r for r in classification.get("repeats", [])}
-    # Context around each unit, in repeat units of the dictionary's unit length.
     context_bp = round(settings.event_context_units * rd.repeat_length_bp)
-    projected = [(seq, strand, global_columns(seq, cons)) for seq, strand in reads]
     results: dict[int, dict[str, Any]] = {}
-    for idx, mut in enumerate(classification.get("mutations_detected", [])):
+    hp_specs: dict[int, tuple[int, int, str, int]] = {}
+    comp_specs: dict[int, tuple[int, int, str, int, int]] = {}
+    for idx, mut in enumerate(mutations):
         rep = repeats.get(mut.get("repeat_index"))
         parent = rd.repeats.get(mut.get("closest_type") or "")
         if rep is None or parent is None:
@@ -418,9 +463,80 @@ def event_read_support(
             continue
         start, end = int(rep["start"]), int(rep["end"])
         run = homopolymer_event_run(mut, rd, cons, start, end, settings)
-        results[idx] = (
-            _homopolymer_support(cons, projected, run, settings)
-            if run is not None
-            else _competition_support(cons, projected, start, end, parent, context_bp, settings)
+        if run is not None:
+            hp_specs[idx] = run
+        else:
+            lo, hi = max(0, start - context_bp), min(len(cons), end + context_bp)
+            comp_specs[idx] = (start, end, parent, lo, hi)
+    if not hp_specs and not comp_specs:
+        return results
+
+    hp_obs: dict[int, list[tuple[str, int]]] = {idx: [] for idx in hp_specs}
+    comp_pieces: dict[int, list[tuple[str, str]]] = {idx: [] for idx in comp_specs}
+    hp_bases = {run[2] for run in hp_specs.values()}
+    peer_runs: list[tuple[int, int, str, int]] = []
+    run_counts: dict[tuple[int, int], defaultdict[str, Counter[int]]] = {}
+    if hp_bases:
+        min_len = min(
+            MIN_RUN,
+            *(max(1, (e - s) - d) for s, e, _b, d in hp_specs.values()),
+        )
+        max_len = settings.hp_max_run_len
+        for st, e, b in _runs(cons, min_len):
+            length = e - st
+            if b in hp_bases and length <= max_len:
+                peer_runs.append((st, e, b, length))
+                run_counts[(st, e)] = defaultdict(Counter)
+
+    cap = settings.hp_max_run_len
+    for seq, strand in reads:
+        proj = global_columns(seq, cons)
+        for idx, (st, e, _b, _d) in hp_specs.items():
+            obs = run_observation(seq, proj, cons, st, e)
+            if obs is not None:
+                hp_obs[idx].append((strand, obs))
+        for st, e, _b, _length in peer_runs:
+            obs = run_observation(seq, proj, cons, st, e)
+            if obs is not None:
+                run_counts[(st, e)][strand][obs if obs < cap else cap] += 1
+        for idx, (_start, _end, _parent, lo, hi) in comp_specs.items():
+            comp_pieces[idx].append((seq[proj.t2q[lo] : proj.t2q[hi]], strand))
+
+    runs_by_class: defaultdict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
+    for st, e, b, length in peer_runs:
+        runs_by_class[(b, length)].append((st, e))
+
+    n_reads = len(reads)
+    for idx, run in hp_specs.items():
+        r_start, _r_end, r_base, _r_shift = run
+
+        def _counts_for(
+            length: int,
+            *,
+            base: str = r_base,
+            exclude: int = r_start,
+        ) -> tuple[int, dict[str, Counter[int]]]:
+            peers = [
+                (st, e) for st, e in runs_by_class.get((base, length), ()) if not st <= exclude < e
+            ]
+            per: dict[str, Counter[int]] = {strand: Counter() for strand in STRANDS}
+            for key in peers:
+                for strand, c in run_counts[key].items():
+                    if strand not in per:
+                        per[strand] = Counter()
+                    per[strand].update(c)
+            return len(peers), per
+
+        obs_list = hp_obs[idx]
+        event_prof, no_event_prof = allele_profiles_from_counts(
+            _counts_for, run, {st for st, _ in obs_list}, settings
+        )
+        results[idx] = _homopolymer_support_from_obs(
+            n_reads, obs_list, event_prof, no_event_prof, run, settings
+        )
+
+    for idx, (start, end, parent, _lo, _hi) in comp_specs.items():
+        results[idx] = _competition_support_from_pieces(
+            cons, comp_pieces[idx], start, end, parent, context_bp, settings
         )
     return results
