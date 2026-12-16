@@ -265,3 +265,20 @@ def test_run_minor_compares_unrounded_bounds_against_in_run_candidates(
     monkeypatch.setattr(run_minor, "_test", lambda *a, **kw: (0.25, 0.2008))
     got_better = run_minor_sites(clean, strands, meta, s, KNOWN, impure=impure)
     assert len(got_better) == 1 and got_better[0]["observation"] == run_minor.CLEAN
+
+
+def test_unmeasured_long_run_beyond_measured_peers_is_not_extrapolated_falsely() -> None:
+    """An isolated benign C10 run (> max_measured C7 + 1) skips wild multi-step extrapolation."""
+    peers_c7 = {("run", 10 + i * 60): ("C", 7) for i in range(4)}
+    target = ("run", 300)
+    meta = {**peers_c7, target: ("C", 10)}
+    # 120 reads per strand -> 4 * 120 = 480 >= hp_stutter_min_class_reads (200) for C7 peers.
+    clean = []
+    strands = []
+    for idx in range(240):
+        row = dict.fromkeys(peers_c7, 7)
+        # Broad realistic C10 intrinsic stutter (10: 60%, 9: 25%, 11: 15%) on pure C10 allele.
+        row[target] = 10 if idx % 20 < 12 else (9 if idx % 20 < 17 else 11)
+        clean.append(row)
+        strands.append("+" if idx % 2 == 0 else "-")
+    assert run_minor_sites(clean, strands, meta, S, KNOWN) == []

@@ -152,30 +152,48 @@ def test_mosaic_dupc_20_to_40_percent_at_minus1u_never_dismissed() -> None:
         assert bool(model.gate_relevant_rejections)
 
 
-def test_stacked_dupc_mosaic_inside_wt_minus1u_slippage_fails_closed() -> None:
-    """A 40% dupC sub-population hiding inside a WT -1u slippage peak is caught by run-minority QC."""
+@pytest.mark.parametrize(
+    ("mut_name", "inner_idx", "parent_unit", "mosaic_frac"),
+    [
+        ("dupC", 11, "X", 0.40),
+        ("dupC", 11, "X", 0.25),
+        ("insG", 11, "X", 0.40),
+        ("insG", 11, "X", 0.25),
+        ("delinsAT", 11, "X", 0.40),
+        ("delinsAT", 11, "X", 0.25),
+        ("dupA", 11, "X", 0.40),
+        ("dupA", 11, "X", 0.25),
+        ("dupA", 16, "C", 0.40),
+        ("ins16bp", 16, "C", 0.25),
+    ],
+)
+def test_stacked_same_backbone_mosaic_inside_wt_minus1u_slippage_fails_closed(
+    mut_name: str, inner_idx: int, parent_unit: str, mosaic_frac: float
+) -> None:
+    """25-40% same-backbone pathogenic mosaics hiding inside WT -1u slippage MUST fail closed."""
     inner = _rich_inner(26)  # 35u total
+    assert inner[inner_idx] == parent_unit  # same backbone: zero phantom repeat-type SNPs
     parent_seq = synth.allele(inner)
     wt_m1_seq = synth.allele(inner[:-1])
-    mut_inner = list(inner[:-1])
-    mut_inner[12] = "X"
-    units = [synth.RD.repeats[u] for u in [*synth.PRE, *mut_inner, *synth.POST]]
-    units[len(synth.PRE) + 12] = apply_mutation(
-        synth.RD.repeats["X"], synth.RD.mutations["dupC"]["changes"]
+    units = [synth.RD.repeats[u] for u in [*synth.PRE, *inner[:-1], *synth.POST]]
+    units[len(synth.PRE) + inner_idx] = apply_mutation(
+        synth.RD.repeats[parent_unit], synth.RD.mutations[mut_name]["changes"]
     )
     mosaic_m1_seq = "".join(units)
 
-    # 36 WT -1u slippage + 24 dupC -1u mosaic = 60 reads (15% of parent; 40% of shadow is dupC).
+    shadow_n = 70
+    mosaic_n = round(shadow_n * mosaic_frac)
+    wt_n = shadow_n - mosaic_n
     reads = (
         _spans_from_seq(parent_seq, 400, seed=40)
-        + _spans_from_seq(wt_m1_seq, 36, seed=41)
-        + _spans_from_seq(mosaic_m1_seq, 24, seed=42)
+        + _spans_from_seq(wt_m1_seq, wt_n, seed=41)
+        + _spans_from_seq(mosaic_m1_seq, mosaic_n, seed=42)
         + _spans_from_seq(_long_allele(), 300, seed=43)
     )
     model = fit_length_model(reads, S, ANCH)
     assert model.gate_relevant_rejections, "precondition: -1u peak must appear as rejected"
     call = recognise_slippage(model, reads, S, UNIT, repeat_dict=synth.RD)
-    assert call.relabeled == 0, model.rejected
+    assert call.relabeled == 0, (mut_name, mosaic_frac, model.rejected)
     assert bool(model.gate_relevant_rejections)
 
 
@@ -357,3 +375,99 @@ def test_engine_never_dismisses_20pct_mosaic_pathogenic_minus1u_control(tmp_path
     }
     decision = compute_clinical_decision(summary)
     assert decision["state"] != "NO_PATHOGENIC_VARIANT_DETECTED"
+
+
+def test_combined_minus1_and_plus1_shadows_cannot_jointly_drain_parent_below_min_peak_reads() -> (
+    None
+):
+    """Two verified shadows (-1u and +1u) must not jointly drain parent.support < min_peak_reads."""
+    from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
+
+    inner = _rich_inner(16)  # 25u
+    parent_seq = synth.allele(inner)
+    m1_seq = synth.allele(inner[:-1])
+    p1_seq = synth.allele([*inner, "X"])
+
+    core_parent = [
+        SpanRead(f"p{i}", parent_seq, 30.0, "+" if i % 2 == 0 else "-", 0, "motif")
+        for i in range(5)
+    ]
+    m1_reads = [
+        SpanRead(f"m{i}", m1_seq, 30.0, "+" if i % 2 == 0 else "-", 0, "motif") for i in range(4)
+    ]
+    p1_reads = [
+        SpanRead(f"u{i}", p1_seq, 30.0, "+" if i % 2 == 0 else "-", 0, "motif") for i in range(4)
+    ]
+    all_members = core_parent + m1_reads + p1_reads  # 13 total (5 core + 4 -1u + 4 +1u)
+    peak = LengthPeak(
+        center_bp=float(len(parent_seq)), support=len(all_members), members=list(all_members)
+    )
+    model = LengthModel(
+        peaks=[peak],
+        rejected=[
+            {
+                "center_bp": float(len(m1_seq)),
+                "units": 24,
+                "support": 4,
+                "reason": "support_below_threshold",
+            },
+            {
+                "center_bp": float(len(p1_seq)),
+                "units": 26,
+                "support": 4,
+                "reason": "support_below_threshold",
+            },
+        ],
+        short_products=[],
+        unassigned=[],
+        total=len(all_members),
+    )
+    lax = replace(
+        S,
+        min_peak_reads=8,
+        slippage_max_parent_frac_minus1=0.45,
+        slippage_max_parent_frac_plus1=0.45,
+    )
+    call = recognise_slippage(
+        model, all_members, lax, UNIT, repeat_dict=synth.RD, parent_consensuses={0: [parent_seq]}
+    )
+    # Only the first shadow (-1u) can verify (13 - 4 = 9 >= 8); +1u would drop to 5 < 8.
+    assert call.relabeled == 1
+    assert model.peaks[0].support >= lax.min_peak_reads
+    assert len(model.gate_relevant_rejections) == 1
+
+
+def test_absorbed_minus1u_dupc_subclone_without_rejected_peak_is_flagged() -> None:
+    """F1 guard: a 15% -1u dupC subclone smoothed into parent flank (0 rejected peaks) fails closed."""
+    from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
+
+    inner = _rich_inner(36)  # 45u
+    assert inner[11] == "X"
+    parent_seq = synth.allele(inner)
+    units = [synth.RD.repeats[u] for u in [*synth.PRE, *inner[:-1], *synth.POST]]
+    units[len(synth.PRE) + 11] = apply_mutation(
+        synth.RD.repeats["X"], synth.RD.mutations["dupC"]["changes"]
+    )
+    mosaic_m1 = "".join(units)
+
+    parent_reads = _spans_from_seq(parent_seq, 200, seed=120)
+    mosaic_reads = _spans_from_seq(mosaic_m1, 35, seed=121)  # 17.5% of parent at -1u
+    all_spans = parent_reads + mosaic_reads
+    # Simulate KDE smoothing the -1u cluster into the parent peak (zero rejected peaks).
+    model = LengthModel(
+        peaks=[
+            LengthPeak(
+                center_bp=float(len(parent_seq)), support=len(all_spans), members=list(all_spans)
+            )
+        ],
+        rejected=[],
+        short_products=[],
+        unassigned=[],
+        total=len(all_spans),
+    )
+    call = recognise_slippage(model, all_spans, S, UNIT, repeat_dict=synth.RD)
+    assert call.relabeled == 0
+    assert any(
+        r.get("flank_subclone") and r["reason"] == "support_below_threshold" for r in model.rejected
+    )
+    assert bool(model.gate_relevant_rejections)

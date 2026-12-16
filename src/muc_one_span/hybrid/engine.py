@@ -367,7 +367,12 @@ def reconstruct_alleles(
     model = fit_length_model(cats.spanning, h, anchors)
     if not model.peaks:
         raise InsufficientEvidenceError("hybrid: no allele length peak passed the thresholds")
-    recognise_slippage(model, cats.spanning, h, unit_bp, repeat_dict=rd, backend=backend)
+    slippage_spans = (
+        [s for s in cats.spanning if id(s) not in {id(d) for d in model.dimer_products}]
+        if model.dimer_products
+        else cats.spanning
+    )
+    recognise_slippage(model, slippage_spans, h, unit_bp, repeat_dict=rd, backend=backend)
     known = known_event_sites(rd, h)
     warn_blind_templates(known, h)
     phased = _groups(model, h, rng, backend, unit_bp, known)
@@ -422,7 +427,9 @@ def reconstruct_alleles(
             trim_to_draft(r, refs[name], h.assign_flank_bp, len(group.draft))
             for r in _cap(extra[name], h.polish_max_reads, rng)
         ]
-        full_reads = [m.seq for m in _cap(group.members, h.polish_max_reads, rng)]
+        polish_members = _cap(group.members, h.polish_max_reads, rng)
+        full_reads = [m.seq for m in polish_members]
+        full_strands = [m.strand for m in polish_members]
         partial_reads = [p for p in partial if len(p) >= h.polish_partial_min_units * unit_bp]
         # Real hybrid read-support evidence: reuses the exact reads that built/polished
         # ``cons`` (no extra rng.sample draws, which would disturb downstream
@@ -436,6 +443,7 @@ def reconstruct_alleles(
                 hp_vote=h.hp_vote,
                 insertion_majority_frac=h.polish_insertion_majority_frac,
                 hp_min_run=h.hp_vote_min_run,
+                full_strands=full_strands,
             )
         else:
             cons, info = polish(
@@ -446,6 +454,7 @@ def reconstruct_alleles(
                 hp_vote=h.hp_vote,
                 insertion_majority_frac=h.polish_insertion_majority_frac,
                 hp_min_run=h.hp_vote_min_run,
+                full_strands=full_strands,
             )
             concordance = consensus_concordance(cons, full_reads, partial_reads)
         qc_reads = [m.seq for m in _cap(group.members, h.qc_residual_max_reads, rng)]

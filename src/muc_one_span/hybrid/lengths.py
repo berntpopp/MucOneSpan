@@ -90,7 +90,7 @@ def _density(lengths: list[float], settings: HybridSettings) -> tuple[list[float
         return [], []
     grid = [lo + step * i for i in range(n_grid)]
     dens = [0.0] * n_grid
-    for value, weight in Counter(lengths).items():
+    for value, weight in sorted(Counter(lengths).items()):
         bw = settings.kde_bandwidth_base_bp + settings.kde_bandwidth_per_bp * value
         reach = settings.kde_kernel_truncation_bw * bw
         first = max(0, int((value - reach - lo) / step))

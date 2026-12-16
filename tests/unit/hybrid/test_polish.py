@@ -306,3 +306,42 @@ def test_polish_with_concordance_matches_polish_and_consensus_concordance() -> N
     conc1 = consensus_concordance(cons1, seqs, None)
     cons2, info2, conc2 = polish_with_concordance(DUPC_ALLELE, seqs, **POLISH)
     assert cons2 == cons1 and info2 == info1 and conc2 == pytest.approx(conc1)
+
+
+def test_homopolymer_vote_strand_aware_recovers_long_c_run_under_asymmetric_stutter() -> None:
+    """Under + strand deletion bias on C runs, strand-aware voting selects cleaner '-' median."""
+    # Consensus has 3 peer C7 runs and 1 target run drafted as C10 (true C11).
+    base_cons = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 10 + "GATAC"
+    )
+    expected = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 11 + "GATAC"
+    )
+
+    def _make(c1: int, c2: int, c3: int, target: int) -> str:
+        return (
+            "GATAC"
+            + "C" * c1
+            + "GTTAC"
+            + "C" * c2
+            + "GTTAC"
+            + "C" * c3
+            + "GTTAC"
+            + "C" * target
+            + "GATAC"
+        )
+
+    # '+' strand: heavy deletion stutter on C7 (only ~40% exact) and under-calls C11 -> C10 (n=20).
+    plus_reads = [_make(6, 7, 5, 10)] * 8 + [_make(7, 6, 6, 9)] * 6 + [_make(5, 5, 7, 10)] * 6
+    # '-' strand: clean on C7 (95% exact) and median C11 on target (n=20).
+    minus_reads = [_make(7, 7, 7, 11)] * 12 + [_make(7, 7, 7, 10)] * 6 + [_make(7, 7, 6, 12)] * 2
+    reads = plus_reads + minus_reads
+    strands = ["+"] * len(plus_reads) + ["-"] * len(minus_reads)
+
+    # Pooled vote without strands under-calls to C10 (26 reads <= 10 vs 14 reads >= 11).
+    pooled, _ = homopolymer_vote(base_cons, reads, min_len=4)
+    assert pooled == base_cons
+
+    # Strand-aware vote identifies '-' as cleaner across peer C7 runs and recovers exact C11.
+    aware, changes = homopolymer_vote(base_cons, reads, min_len=4, full_strands=strands)
+    assert aware == expected and changes == 1

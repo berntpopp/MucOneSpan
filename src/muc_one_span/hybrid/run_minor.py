@@ -385,11 +385,31 @@ def run_minor_sites(
     found: dict[Site, tuple[float, dict[str, Any]]] = {}
     if impure is not None and settings.phase_run_minor_in_run:
         found = _in_run_sites(peers, (clean, impure, strands), settings, known)
+    max_measured: dict[str, int] = {}
+    if settings.hp_stutter_model == "length":
+        for (base, ln), n_runs in peers.cls_n.items():
+            if n_runs < settings.hp_stutter_min_class_runs:
+                continue
+            if (base not in max_measured or ln > max_measured[base]) and any(
+                sum(peers.cls_totals.get((base, ln, st), _EMPTY_COUNTER).values())
+                >= settings.hp_stutter_min_class_reads
+                for st in ("+", "-")
+            ):
+                max_measured[base] = ln
     for site, per in peers.site.items():
+        base, major = modal[site]
+        # Beyond max_measured + 1 with zero peer runs (e.g. benign C10/C13 runs vs C7 peers),
+        # multi-step geometric stutter extrapolation collapses the major profile.
+        if (
+            settings.hp_stutter_model == "length"
+            and base in max_measured
+            and major > max_measured[base] + 1
+            and peers.counter(base, major, "+", site)[0] < settings.hp_stutter_min_class_runs
+        ):
+            continue
         c: Counter[int] = Counter()
         for counter in per.values():
             c.update(counter)
-        major = modal[site][1]
         best: tuple[float, float, int] | None = None
         for minor, n in c.items():
             if minor == major or n < settings.phase_min_minor_reads:

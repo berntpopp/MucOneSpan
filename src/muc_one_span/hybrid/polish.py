@@ -202,19 +202,77 @@ def _median_run_length(lengths: list[int], current: int) -> int:
     return max(1, half + 1)
 
 
+_MIN_STRAND_VOTE_READS = 10
+_MIN_STRAND_PEER_OBS = 20
+_MIN_STRAND_PURITY_DIFF = 0.10
+_STRAND_PEER_LONG_MIN_LEN = 5
+
+
+def _mode_count(lengths: list[int]) -> int:
+    return Counter(lengths).most_common(1)[0][1] if lengths else 0
+
+
+def _strand_aware_run_length(
+    base: str,
+    current: int,
+    all_lengths: list[int],
+    lp: list[int],
+    lm: list[int],
+    peer_long: dict[str, tuple[int, int, int, int]],
+    peer_all: dict[str, tuple[int, int, int, int]],
+    cur_mode_p: int,
+    cur_mode_m: int,
+) -> int:
+    """Resolve strand-disagreeing homopolymer medians via the cleaner strand for ``base``."""
+    pooled = _median_run_length(all_lengths, current)
+    if len(lp) < _MIN_STRAND_VOTE_READS or len(lm) < _MIN_STRAND_VOTE_READS:
+        return pooled
+    mp = _median_run_length(lp, current)
+    mm = _median_run_length(lm, current)
+    if mp == mm:
+        return pooled
+    # Leave-one-out peer runs of the same base identify the non-stuttering strand in
+    # strand-asymmetric chemistries (e.g. ONT R10 '-' for C runs, '+' for G runs).
+    is_long = current >= _STRAND_PEER_LONG_MIN_LEN
+    lm_p, lt_p, lm_m, lt_m = peer_long.get(base, (0, 0, 0, 0))
+    if is_long:
+        lm_p, lt_p, lm_m, lt_m = (
+            lm_p - cur_mode_p,
+            lt_p - len(lp),
+            lm_m - cur_mode_m,
+            lt_m - len(lm),
+        )
+    am_p, at_p, am_m, at_m = peer_all.get(base, (0, 0, 0, 0))
+    am_p, at_p, am_m, at_m = am_p - cur_mode_p, at_p - len(lp), am_m - cur_mode_m, at_m - len(lm)
+    if lt_p >= _MIN_STRAND_PEER_OBS and lt_m >= _MIN_STRAND_PEER_OBS:
+        pur_p, pur_m = lm_p / lt_p, lm_m / lt_m
+    elif at_p >= _MIN_STRAND_PEER_OBS and at_m >= _MIN_STRAND_PEER_OBS:
+        pur_p, pur_m = am_p / at_p, am_m / at_m
+    else:
+        pur_p, pur_m = cur_mode_p / len(lp), cur_mode_m / len(lm)
+    if pur_p - pur_m >= _MIN_STRAND_PURITY_DIFF:
+        return mp
+    if pur_m - pur_p >= _MIN_STRAND_PURITY_DIFF:
+        return mm
+    return pooled
+
+
 def homopolymer_vote(
     cons: str,
     full: list[str],
     partial: list[str] | None = None,
     *,
     min_len: int,
+    full_strands: list[str] | None = None,
     _projections_in: list[tuple[str, Columns, bool]] | None = None,
 ) -> tuple[str, int]:
     """Set each run (>= min_len) to the median run length of the reads covering it.
 
     Only reads that cover the run and observe it (``run_observation``) vote; a run
     with no such read keeps its length. Exact .5 median ties keep/round toward the
-    current consensus length instead of biasing toward +1 insertions.
+    current consensus length instead of biasing toward +1 insertions. When
+    ``full_strands`` is provided and ``+``/``-`` medians disagree, the strand with
+    higher modal purity across peer runs of the same base resolves the length.
     """
     runs = _runs(cons, min_len)
     if not runs or not (full or partial):
@@ -222,14 +280,65 @@ def homopolymer_vote(
     projections = (
         _projections_in if _projections_in is not None else _projections(cons, full, partial or [])
     )
-    out, pos, changes = [], 0, 0
+    use_strands = full_strands is not None and len(full_strands) == len(full)
+    if not use_strands:
+        out, pos, changes = [], 0, 0
+        for start, end, base in runs:
+            lengths = [
+                obs
+                for r, p, _ in projections
+                if p.covers(start, end)
+                and (obs := run_observation(r, p, cons, start, end)) is not None
+            ]
+            new_len = _median_run_length(lengths, end - start)
+            out.append(cons[pos:start])
+            out.append(base * new_len)
+            changes += int(new_len != end - start)
+            pos = end
+        out.append(cons[pos:])
+        return "".join(out), changes
+
+    assert full_strands is not None
+    run_rows: list[tuple[int, int, str, list[int], list[int], list[int], int, int]] = []
+    peer_long: dict[str, list[int]] = {}
+    peer_all: dict[str, list[int]] = {}
     for start, end, base in runs:
-        lengths = [
-            obs
-            for r, p, _ in projections
-            if p.covers(start, end) and (obs := run_observation(r, p, cons, start, end)) is not None
-        ]
-        new_len = _median_run_length(lengths, end - start)
+        all_lengths: list[int] = []
+        lp: list[int] = []
+        lm: list[int] = []
+        for idx, (r, p, is_partial) in enumerate(projections):
+            if (
+                p.covers(start, end)
+                and (obs := run_observation(r, p, cons, start, end)) is not None
+            ):
+                all_lengths.append(obs)
+                if not is_partial and idx < len(full_strands):
+                    st = full_strands[idx]
+                    if st == "+":
+                        lp.append(obs)
+                    elif st == "-":
+                        lm.append(obs)
+        mp_cnt, mm_cnt = _mode_count(lp), _mode_count(lm)
+        tot_all = peer_all.setdefault(base, [0, 0, 0, 0])
+        tot_all[0] += mp_cnt
+        tot_all[1] += len(lp)
+        tot_all[2] += mm_cnt
+        tot_all[3] += len(lm)
+        if end - start >= _STRAND_PEER_LONG_MIN_LEN:
+            tot_long = peer_long.setdefault(base, [0, 0, 0, 0])
+            tot_long[0] += mp_cnt
+            tot_long[1] += len(lp)
+            tot_long[2] += mm_cnt
+            tot_long[3] += len(lm)
+        run_rows.append((start, end, base, all_lengths, lp, lm, mp_cnt, mm_cnt))
+
+    peer_long_t = {b: (v[0], v[1], v[2], v[3]) for b, v in peer_long.items()}
+    peer_all_t = {b: (v[0], v[1], v[2], v[3]) for b, v in peer_all.items()}
+    out, pos, changes = [], 0, 0
+    for start, end, base, all_lengths, lp, lm, mp_cnt, mm_cnt in run_rows:
+        new_len = _strand_aware_run_length(
+            base, end - start, all_lengths, lp, lm, peer_long_t, peer_all_t, mp_cnt, mm_cnt
+        )
         out.append(cons[pos:start])
         out.append(base * new_len)
         changes += int(new_len != end - start)
@@ -295,6 +404,7 @@ def _polish_core(
     hp_vote: bool,
     insertion_majority_frac: float,
     hp_min_run: int,
+    full_strands: list[str] | None = None,
 ) -> tuple[str, dict[str, Any], list[tuple[str, Columns, bool]] | None]:
     partial_list = partial or []
     info: dict[str, Any] = {"rounds": []}
@@ -316,7 +426,12 @@ def _polish_core(
             if cached is None:
                 cached = _projections(cons, full, partial_list)
             cons, hp = homopolymer_vote(
-                cons, full, partial_list, min_len=hp_min_run, _projections_in=cached
+                cons,
+                full,
+                partial_list,
+                min_len=hp_min_run,
+                full_strands=full_strands,
+                _projections_in=cached,
             )
             if hp:
                 cached = None
@@ -338,6 +453,7 @@ def polish(
     hp_vote: bool,
     insertion_majority_frac: float,
     hp_min_run: int,
+    full_strands: list[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Run ``rounds`` pileup rounds, each followed by an optional homopolymer vote."""
     cons, info, _cached = _polish_core(
@@ -348,6 +464,7 @@ def polish(
         hp_vote=hp_vote,
         insertion_majority_frac=insertion_majority_frac,
         hp_min_run=hp_min_run,
+        full_strands=full_strands,
     )
     return cons, info
 
@@ -361,6 +478,7 @@ def polish_with_concordance(
     hp_vote: bool,
     insertion_majority_frac: float,
     hp_min_run: int,
+    full_strands: list[str] | None = None,
 ) -> tuple[str, dict[str, Any], float]:
     """Polish ``cons`` and compute ``consensus_concordance`` reusing converged projections."""
     cons, info, cached = _polish_core(
@@ -371,6 +489,7 @@ def polish_with_concordance(
         hp_vote=hp_vote,
         insertion_majority_frac=insertion_majority_frac,
         hp_min_run=hp_min_run,
+        full_strands=full_strands,
     )
     concordance = consensus_concordance(cons, full, partial, _projections_in=cached)
     return cons, info, concordance

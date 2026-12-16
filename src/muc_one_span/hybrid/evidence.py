@@ -44,7 +44,6 @@ from muc_one_span.hybrid.align import Columns, edit_distance, global_columns
 from muc_one_span.hybrid.polish import _runs, polish, run_observation
 from muc_one_span.hybrid.stutter import (
     MIN_RUN,
-    allele_profiles,
     allele_profiles_from_counts,
     class_counts,
 )
@@ -324,23 +323,6 @@ def _homopolymer_support_from_obs(
     }
 
 
-def _homopolymer_support(
-    cons: str,
-    reads: list[tuple[str, str, Columns]],
-    run: tuple[int, int, str, int],
-    s: HybridSettings,
-) -> dict[str, Any]:
-    start, end, _base, _shift = run
-    obs = [
-        (st, k)
-        for seq, st, p in reads
-        if (k := run_observation(seq, p, cons, start, end)) is not None
-    ]
-    # Each allele is convolved with the stutter of its own run length (Task 15f).
-    event, no_event = allele_profiles(cons, reads, run, {st for st, _ in obs}, s)
-    return _homopolymer_support_from_obs(len(reads), obs, event, no_event, run, s)
-
-
 def _favours(piece: str, event: str, alternatives: list[str]) -> int:
     """+1 when the read piece is closer to the event allele than to every alternative,
     -1 when an alternative is closer, 0 for a tie (a tie is never support)."""
@@ -404,20 +386,6 @@ def _competition_support_from_pieces(
         "strand_alt_frac": _strand_fracs(per_strand),
         "status": competition_status(n, alt, ref, s),
     }
-
-
-def _competition_support(
-    cons: str,
-    reads: list[tuple[str, str, Columns]],
-    start: int,
-    end: int,
-    parent: str,
-    context_bp: int,
-    s: HybridSettings,
-) -> dict[str, Any]:
-    lo, hi = max(0, start - context_bp), min(len(cons), end + context_bp)
-    pieces = [(seq[proj.t2q[lo] : proj.t2q[hi]], strand) for seq, strand, proj in reads]
-    return _competition_support_from_pieces(cons, pieces, start, end, parent, context_bp, s)
 
 
 def _not_localized() -> dict[str, Any]:
