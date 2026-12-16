@@ -8,9 +8,11 @@ from dataclasses import replace
 import pytest
 
 from muc_one_span.config import apply_mutation
+from muc_one_span.hybrid.known_events import known_event_sites
 from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
 from muc_one_span.hybrid.polish import _runs
 from muc_one_span.hybrid.slippage import recognise_slippage
+from muc_one_span.hybrid.slippage_qc import shadow_heterogeneity
 from muc_one_span.hybrid.spans import Anchors, SpanRead, categorize_reads
 from muc_one_span.settings import HybridSettings
 from tests.unit.hybrid import synth
@@ -119,6 +121,60 @@ def test_random_unit_wt_slippage_mixed_with_minus1u_mosaic_is_flagged(
     assert any(r.get("flank_subclone") for r in model.rejected), mut_name
 
 
+def _ont_stutter_read(
+    seq: str,
+    strand: str,
+    idx: int,
+    rng: random.Random,
+    *,
+    c7_del_plus: float = 0.25,
+    c7_del_minus: float = 0.0,
+    c8_del_plus: float = 0.35,
+    c8_del_minus: float = 0.10,
+) -> SpanRead:
+    out = []
+    pos = 0
+    for s, e, b in _runs(seq, 7):
+        out.append(seq[pos:s])
+        ln = e - s
+        r = rng.random()
+        if ln == 8:
+            if (strand == "+" and r < c8_del_plus) or (strand == "-" and r < c8_del_minus):
+                ln = 7
+        elif ln == 7:
+            if (strand == "+" and r < c7_del_plus) or (strand == "-" and r < c7_del_minus):
+                ln = 6
+            elif r > 0.96:
+                ln = 8
+        out.append(b * ln)
+        pos = e
+    out.append(seq[pos:])
+    return SpanRead(f"sh_{idx}", "".join(out), 28.0, strand, 0, "motif")
+
+
+def _shadow_model(
+    parent_seq: str,
+    parent_reads: list[SpanRead],
+    shadow_reads: list[SpanRead],
+    shadow_bp: int,
+    shadow_units: int,
+) -> LengthModel:
+    return LengthModel(
+        peaks=[LengthPeak(float(len(parent_seq)), len(parent_reads), list(parent_reads))],
+        rejected=[
+            {
+                "center_bp": float(shadow_bp),
+                "units": shadow_units,
+                "support": len(shadow_reads),
+                "reason": "support_below_threshold",
+            }
+        ],
+        short_products=[],
+        unassigned=list(shadow_reads),
+        total=len(parent_reads) + len(shadow_reads),
+    )
+
+
 def test_ont_stuttered_35pct_stacked_dupc_in_70_read_shadow_fails_closed() -> None:
     """Round 2 #2: realistic ONT + strand C8->C7 stutter in a 70-read shadow must still catch dupC."""
     inner = _rich_inner(26)  # 35u
@@ -132,49 +188,194 @@ def test_ont_stuttered_35pct_stacked_dupc_in_70_read_shadow_fails_closed() -> No
     dupc_m1 = "".join(units)
 
     rng = random.Random(99)
-
-    def _stutter_read(seq: str, strand: str, idx: int) -> SpanRead:
-        out = []
-        pos = 0
-        for s, e, b in _runs(seq, 7):
-            out.append(seq[pos:s])
-            ln = e - s
-            r = rng.random()
-            if ln == 8:
-                if (strand == "+" and r < 0.35) or (strand == "-" and r < 0.10):
-                    ln = 7
-            elif ln == 7:
-                if strand == "+" and r < 0.25:
-                    ln = 6
-                elif r > 0.96:
-                    ln = 8
-            out.append(b * ln)
-            pos = e
-        out.append(seq[pos:])
-        return SpanRead(f"sh_{idx}", "".join(out), 28.0, strand, 0, "motif")
-
     shadow_reads = [
-        _stutter_read(dupc_m1 if i < 24 else wt_m1, "+" if i % 2 == 0 else "-", i)
+        _ont_stutter_read(dupc_m1 if i < 24 else wt_m1, "+" if i % 2 == 0 else "-", i, rng)
         for i in range(70)
     ]
     parent_reads = _spans_from_seq(parent_seq, 400, seed=420)
-    all_spans = parent_reads + shadow_reads
-    model = LengthModel(
-        peaks=[LengthPeak(float(len(parent_seq)), len(parent_reads), list(parent_reads))],
-        rejected=[
-            {
-                "center_bp": float(len(wt_m1)),
-                "units": 34,
-                "support": 70,
-                "reason": "support_below_threshold",
-            }
-        ],
-        short_products=[],
-        unassigned=list(shadow_reads),
-        total=len(all_spans),
-    )
-    call = recognise_slippage(model, all_spans, S, UNIT, repeat_dict=synth.RD)
+    model = _shadow_model(parent_seq, parent_reads, shadow_reads, len(wt_m1), 34)
+    call = recognise_slippage(model, parent_reads + shadow_reads, S, UNIT, repeat_dict=synth.RD)
     assert call.relabeled == 0 and model.gate_relevant_rejections
+
+
+def test_round3_stacked_inscccc_and_low_af_dupc_shadows_fail_closed() -> None:
+    """Round 3 #1: 40% insCCCC (n=70), 26% HiFi dupC (n=35), and 25.7% ONT dupC (n=70) fail closed."""
+    inner = _rich_inner(26)  # 35u
+    assert inner[11] == "X"
+    parent_seq = synth.allele(inner)
+    wt_m1 = synth.allele(inner[:-1])
+    parent_reads = _spans_from_seq(parent_seq, 400, seed=520)
+
+    def _mut_m1(mut_name: str) -> str:
+        units = [synth.RD.repeats[u] for u in [*synth.PRE, *inner[:-1], *synth.POST]]
+        units[len(synth.PRE) + 11] = apply_mutation(
+            synth.RD.repeats["X"], synth.RD.mutations[mut_name]["changes"]
+        )
+        return "".join(units)
+
+    # (a) 40% (28/70) stacked insCCCC (C7->C11, |delta|=4 > phase_run_bg_window=3) at n=70.
+    ins4_reads = _spans_from_seq(wt_m1, 42, seed=521, err=0.01) + _spans_from_seq(
+        _mut_m1("insCCCC"), 28, seed=522, err=0.01
+    )
+    m_ins4 = _shadow_model(parent_seq, parent_reads, ins4_reads, len(wt_m1), 34)
+    c_ins4 = recognise_slippage(
+        m_ins4,
+        parent_reads + ins4_reads,
+        S,
+        UNIT,
+        repeat_dict=synth.RD,
+        parent_consensuses={0: [parent_seq]},
+    )
+    assert c_ins4.relabeled == 0 and m_ins4.gate_relevant_rejections
+
+    # (b) 26% (9/35) HiFi stacked dupC in a 35-read shadow.
+    dupc_m1 = _mut_m1("dupC")
+    hifi_reads = _spans_from_seq(wt_m1, 26, seed=523, err=0.015) + _spans_from_seq(
+        dupc_m1, 9, seed=524, err=0.015
+    )
+    m_hifi = _shadow_model(parent_seq, parent_reads, hifi_reads, len(wt_m1), 34)
+    c_hifi = recognise_slippage(
+        m_hifi,
+        parent_reads + hifi_reads,
+        S,
+        UNIT,
+        repeat_dict=synth.RD,
+        parent_consensuses={0: [parent_seq]},
+    )
+    assert c_hifi.relabeled == 0 and m_hifi.gate_relevant_rejections
+
+    # (c) 25.7% (18/70) ONT-stuttered stacked dupC in a 70-read shadow.
+    rng = random.Random(525)
+    ont_reads = [
+        _ont_stutter_read(dupc_m1 if i < 18 else wt_m1, "+" if i % 2 == 0 else "-", i, rng)
+        for i in range(70)
+    ]
+    m_ont = _shadow_model(parent_seq, parent_reads, ont_reads, len(wt_m1), 34)
+    c_ont = recognise_slippage(
+        m_ont,
+        parent_reads + ont_reads,
+        S,
+        UNIT,
+        repeat_dict=synth.RD,
+        parent_consensuses={0: [parent_seq]},
+    )
+    assert c_ont.relabeled == 0 and m_ont.gate_relevant_rejections
+
+
+def test_round3_wt_ont_and_hifi_70_read_shadows_pass_cleanly() -> None:
+    """Round 3 #1: relaxing shadow alpha=0.05 and always checking clean peers must not FP on WT n=70."""
+    inner = _rich_inner(26)  # 35u
+    parent_seq = synth.allele(inner)
+    wt_m1 = synth.allele(inner[:-1])
+    parent_reads = _spans_from_seq(parent_seq, 400, seed=530)
+
+    # Pure WT HiFi 70-read shadow.
+    hifi_wt = _spans_from_seq(wt_m1, 70, seed=531, err=0.015)
+    m_hifi = _shadow_model(parent_seq, parent_reads, hifi_wt, len(wt_m1), 34)
+    c_hifi = recognise_slippage(
+        m_hifi,
+        parent_reads + hifi_wt,
+        S,
+        UNIT,
+        repeat_dict=synth.RD,
+        parent_consensuses={0: [parent_seq]},
+    )
+    assert c_hifi.relabeled == 1 and not m_hifi.gate_relevant_rejections
+
+    # Pure WT ONT-stuttered 70-read shadow.
+    rng = random.Random(532)
+    ont_wt = [
+        _ont_stutter_read(wt_m1, "+" if i % 2 == 0 else "-", i, rng, c7_del_minus=0.05)
+        for i in range(70)
+    ]
+    m_ont = _shadow_model(parent_seq, parent_reads, ont_wt, len(wt_m1), 34)
+    c_ont = recognise_slippage(
+        m_ont,
+        parent_reads + ont_wt,
+        S,
+        UNIT,
+        repeat_dict=synth.RD,
+        parent_consensuses={0: [parent_seq]},
+    )
+    assert c_ont.relabeled == 1 and not m_ont.gate_relevant_rejections
+
+
+def test_round3_small_shifted_flank_insg_and_stuttered_del18_31_fail_closed() -> None:
+    """Round 3 #2: 4/14 shifted flank insG and skewed ONT C7->C6 del18_31 must both fail closed."""
+    inner = _rich_inner(51)  # 60u total
+    assert inner[20] == "X"
+    parent_seq = synth.allele(inner)
+
+    # (a) 4/14 (29%) small shifted flank band: 10 random-unit WT -1u slippage + 4 -1u insG reads.
+    rng_a = random.Random(601)
+    wt_small = [
+        _spans_from_seq(
+            synth.allele(inner[: (d := rng_a.randrange(5, 45))] + inner[d + 1 :]),
+            1,
+            seed=610 + i,
+        )[0]
+        for i in range(10)
+    ]
+    u_insg = [synth.RD.repeats[u] for u in [*synth.PRE, *inner[:-1], *synth.POST]]
+    u_insg[len(synth.PRE) + 20] = apply_mutation(
+        synth.RD.repeats["X"], synth.RD.mutations["insG"]["changes"]
+    )
+    insg_reads = _spans_from_seq("".join(u_insg), 4, seed=620)
+    parent_small = _spans_from_seq(parent_seq, 200, seed=621)
+    all_a = parent_small + wt_small + insg_reads
+    m_a = LengthModel(
+        peaks=[LengthPeak(float(len(parent_seq)), len(all_a), list(all_a))],
+        rejected=[],
+        short_products=[],
+        unassigned=[],
+        total=len(all_a),
+    )
+    recognise_slippage(
+        m_a, all_a, S, UNIT, repeat_dict=synth.RD, parent_consensuses={0: [parent_seq]}
+    )
+    assert any(r.get("flank_subclone") for r in m_a.rejected) and m_a.gate_relevant_rejections
+
+    # (b) Skewed ONT + C7->C6 stutter (65% + / 15% -, 80/20 strand skew) collapses del18_31
+    # raw carrier unit median from 46 -> 45 (0 mod 3), while non-carriers shift toward 59 (delta=-14).
+    wt_m1 = synth.allele(inner[:-1])
+    rng_b = random.Random(630)
+    u_del = [synth.RD.repeats[u] for u in [*synth.PRE, *inner[:-1], *synth.POST]]
+    u_del[len(synth.PRE) + 20] = apply_mutation(
+        synth.RD.repeats["X"], synth.RD.mutations["del18_31"]["changes"]
+    )
+    del_seq = "".join(u_del)
+    wt_stut = [
+        _ont_stutter_read(
+            synth.allele(inner[: (d := rng_b.randrange(5, 45))] + inner[d + 1 :]),
+            "+" if i % 5 != 0 else "-",
+            i,
+            rng_b,
+            c7_del_plus=0.65,
+            c7_del_minus=0.15,
+        )
+        for i in range(42)
+    ]
+    del_stut = [
+        _ont_stutter_read(
+            del_seq,
+            "+" if i % 5 != 0 else "-",
+            100 + i,
+            rng_b,
+            c7_del_plus=0.65,
+            c7_del_minus=0.15,
+        )
+        for i in range(28)
+    ]
+    known = known_event_sites(synth.RD, S)
+    rseqs = set(synth.RD.repeats.values())
+    het_wt = shadow_heterogeneity(
+        wt_m1, wt_stut, S, UNIT, known=known, repeat_seqs=rseqs, allow_col_snps=True
+    )
+    assert het_wt.col_hits > 2 and not het_wt.flagged
+    het_del = shadow_heterogeneity(
+        wt_m1, wt_stut + del_stut, S, UNIT, known=known, repeat_seqs=rseqs, allow_col_snps=True
+    )
+    assert het_del.col_hits > 2 and het_del.flagged
 
 
 @pytest.mark.parametrize(
@@ -197,22 +398,8 @@ def test_small_14_read_shadow_with_stacked_mosaic_fails_closed(
         "".join(units), n_mosaic, seed=411
     )
     parent_reads = _spans_from_seq(parent_seq, 250, seed=412)
-    all_spans = parent_reads + shadow_reads
-    model = LengthModel(
-        peaks=[LengthPeak(float(len(parent_seq)), len(parent_reads), list(parent_reads))],
-        rejected=[
-            {
-                "center_bp": float(len(wt_m1)),
-                "units": 34,
-                "support": 14,
-                "reason": "support_below_threshold",
-            }
-        ],
-        short_products=[],
-        unassigned=list(shadow_reads),
-        total=len(all_spans),
-    )
-    call = recognise_slippage(model, all_spans, S, UNIT, repeat_dict=synth.RD)
+    model = _shadow_model(parent_seq, parent_reads, shadow_reads, len(wt_m1), 34)
+    call = recognise_slippage(model, parent_reads + shadow_reads, S, UNIT, repeat_dict=synth.RD)
     assert call.relabeled == 0 and model.gate_relevant_rejections
 
 

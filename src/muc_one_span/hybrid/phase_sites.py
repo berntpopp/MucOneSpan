@@ -21,7 +21,7 @@ import statistics
 from collections import Counter, defaultdict
 from typing import Any
 
-from muc_one_span.hybrid.align import global_columns
+from muc_one_span.hybrid.align import Columns, global_columns
 from muc_one_span.hybrid.polish import _runs, read_run_length, run_bounded
 from muc_one_span.hybrid.run_strand import run_mixture
 from muc_one_span.settings import HybridSettings
@@ -43,6 +43,7 @@ def features(
     *,
     clean: list[dict[Site, int]] | None = None,
     impure: list[dict[Site, int]] | None = None,
+    projections: list[Columns] | None = None,
 ) -> tuple[list[dict[Site, Any]], Meta]:
     """Per-read alleles at every column, insertion slot and homopolymer-run site.
 
@@ -58,7 +59,8 @@ def features(
     read also appends the site-table length of every run it keeps both bounding bases of but
     does not observe cleanly (another base inside the run: ``polish.run_bounded``); the
     run-minority tier compares it with the known-event run signatures (insG and
-    delinsAT split an X unit's C7 run).
+    delinsAT split an X unit's C7 run). When ``projections`` is given, each read's
+    ``align.Columns`` projection is appended so callers can reuse the single alignment pass.
     """
     runs = _runs(cons, settings.phase_run_min_len)
     in_run = {i for s, e, _ in runs for i in range(s, e)}
@@ -81,6 +83,8 @@ def features(
     feats = []
     for read in reads:
         proj = global_columns(read, cons)
+        if projections is not None:
+            projections.append(proj)
         pcols = proj.cols
         pins = proj.ins
         pt2q = proj.t2q

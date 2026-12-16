@@ -311,3 +311,40 @@ def test_run_minor_catches_canonical_pathogenic_minorities_when_max_measured_is_
         strands.append("+" if idx % 2 == 0 else "-")
     got = run_minor_sites(clean, strands, meta, S, KNOWN)
     assert len(got) == 1 and got[0]["site"] == target and got[0]["minor"] == minor_len
+
+
+@pytest.mark.parametrize("noisy_strand", ["+", "-"])
+def test_cleaner_strand_long_major_resolves_asymmetric_stutter_on_both_strands(
+    noisy_strand: str,
+) -> None:
+    """Round 3 #4: active +/- cleaner-strand branches of _cleaner_strand_long_major (L404/L406)."""
+    peers_c7 = {("run", 10 + i * 60): ("C", 7) for i in range(4)}
+    target = ("run", 300)
+    meta = {**peers_c7, target: ("C", 10)}
+    clean_wt, clean_mut, strands = [], [], []
+    for idx in range(240):
+        strand = "+" if idx % 2 == 0 else "-"
+        s_idx = idx // 2  # 0..119 per strand
+        noisy = strand == noisy_strand
+        # C7 peers: noisy strand 55% pure vs cleaner strand 95% pure (purity diff 0.40 >= 0.10).
+        peer_len = 6 if (noisy and s_idx % 20 < 9) or (not noisy and s_idx % 20 == 0) else 7
+        row_wt = dict.fromkeys(peers_c7, peer_len)
+        # Pure C10: noisy strand 85% C9 pulls pooled mode to C9 (>8); cleaner strand median stays C10.
+        row_wt[target] = 9 if (noisy and s_idx < 102) or (not noisy and s_idx < 24) else 10
+        clean_wt.append(row_wt)
+
+        # 82% C10 + 18% C11 (insCCCC): pooled mode stays C9, cleaner median is C10, C11 detected.
+        row_mut = dict.fromkeys(peers_c7, peer_len)
+        if s_idx < 22:
+            row_mut[target] = 11
+        elif (noisy and s_idx < 100) or (not noisy and s_idx < 46):
+            row_mut[target] = 9
+        else:
+            row_mut[target] = 10
+        clean_mut.append(row_mut)
+        strands.append(strand)
+
+    assert run_minor_sites(clean_wt, strands, meta, S, KNOWN) == []
+    got = run_minor_sites(clean_mut, strands, meta, S, KNOWN)
+    assert len(got) == 1 and got[0]["site"] == target
+    assert (got[0]["major"], got[0]["minor"]) == (10, 11)
