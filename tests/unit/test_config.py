@@ -167,3 +167,23 @@ class TestMutationCatalog:
                 break
         else:
             pytest.fail("dupC on X not found in mutated_sequences")
+
+    def test_apply_mutation_replace_matches_muconeup_semantics(self):
+        """replace uses 1-based inclusive [start, end] matching MucOneUp."""
+        from muc_one_span.config import apply_mutation
+
+        assert (
+            apply_mutation("GCCCAC", [{"type": "replace", "start": 2, "end": 2, "sequence": "A"}])
+            == "GACCAC"
+        )
+        assert (
+            apply_mutation("GCCCAC", [{"type": "replace", "start": 2, "end": 4, "sequence": "TT"}])
+            == "GTTAC"
+        )
+
+    def test_benign_inframe_templates_loaded(self):
+        """Benign in-frame controls load with type='benign_inframe' alongside real mutations."""
+        rd = load_repeat_dictionary()
+        for name in ("insCCC_benign", "insCCCCCC_benign", "delCCC_benign", "del3bp_pos30_benign"):
+            assert name in rd.mutations
+            assert rd.mutations[name]["type"] == "benign_inframe"

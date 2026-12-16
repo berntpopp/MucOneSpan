@@ -78,17 +78,21 @@ def template_signatures(
 
 
 def known_event_sites(rd: RepeatDictionary, settings: HybridSettings) -> KnownEventSites:
-    """Signatures of every dictionary template in each of its allowed parent units."""
+    """Signatures of every real frameshifting dictionary template in each allowed unit."""
     context = rd.repeats[rd.canonical_repeat]
     runs: set[tuple[str, int, int]] = set()
     inserted: set[str] = set()
     blind: list[tuple[str, str]] = []
     for name, template in rd.mutations.items():
+        if template.get("type", "real") != "real":
+            continue
         for unit in template.get("allowed_repeats") or []:
             parent = rd.repeats.get(unit)
             if parent is None:
                 continue
             mutated = apply_mutation(parent, template.get("changes") or [])
+            if (len(mutated) - len(parent)) % 3 == 0:
+                continue
             r, i = template_signatures(parent, mutated, context, settings)
             if not r and not i:
                 blind.append((name, unit))

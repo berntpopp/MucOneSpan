@@ -62,8 +62,15 @@ BLIND: tuple[tuple[str, str], ...] = ()
 TEMPLATE_UNITS = [
     (name, unit)
     for name, template in synth.RD.mutations.items()
+    if template.get("type", "real") == "real"
     for unit in template["allowed_repeats"]
     if unit in synth.RD.repeats
+    and (
+        len(apply_mutation(synth.RD.repeats[unit], template["changes"]))
+        - len(synth.RD.repeats[unit])
+    )
+    % 3
+    != 0
 ]
 
 
@@ -95,8 +102,15 @@ def test_every_template_signature_is_protected(name: str, unit: str) -> None:
 
 
 def test_blind_templates_are_listed() -> None:
-    """Every template changes a run or an insertion slot of the table."""
+    """Every real frameshifting template changes a run or an insertion slot of the table."""
     assert KNOWN.blind == BLIND
+
+
+def test_benign_inframe_templates_are_excluded_from_known_event_signatures() -> None:
+    """Benign in-frame controls must neither pollute pathogenic run signatures nor add blind pairs."""
+    assert KNOWN.blind == ()
+    assert ("C", 7, 10) not in KNOWN.runs  # insCCC_benign
+    assert ("C", 7, 13) not in KNOWN.runs  # insCCCCCC_benign
 
 
 @pytest.mark.parametrize(
