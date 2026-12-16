@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+import muc_one_span.muc1_fs as muc1_fs_mod
 from muc_one_span.classify import classify_sequence
 from muc_one_span.clinical_gates import is_benign_in_frame, mutation_blockers
 from muc_one_span.config import RepeatDictionary, apply_mutation, load_repeat_dictionary
@@ -11,14 +12,15 @@ from muc_one_span.muc1_fs import (
     EXON1_EXON2_5P_AA_SHORT,
     EXON2_3P_LEN_BP,
     EXON2_SPLICE_DONOR,
+    MUC1FS_MIN_RIGHT_FLANK_BP,
     MUC1FS_PTC_OFFSET_BP,
     MUC1FS_TAIL_AA,
     analyze_exon2_frameshift,
     dna_to_protein,
     exploratory_stratum_780,
-    localization_dispersion_qc,
     reading_frame_shift_label,
     summarize_diploid_frameshift,
+    summarize_summary_muc1_fs,
 )
 
 
@@ -217,7 +219,8 @@ def test_compound_plus1_and_minus1_restores_frame(rd: RepeatDictionary) -> None:
         assert m["produces_muc1_fs"] is False
 
 
-def test_diploid_summary_and_exploratory_stratum_and_dispersion_qc(rd: RepeatDictionary) -> None:
+def test_diploid_summary_and_exploratory_stratum(rd: RepeatDictionary) -> None:
+    assert not any("dispersion" in name for name in dir(muc1_fs_mod))
     dupc = apply_mutation(rd.repeats["X"], rd.mutations["dupC"]["changes"])
     vntr_mut, sym_m, len_m = _build_allele(rd, ["X"] * 51, mut_pos_1based=20, mut_seq=dupc)
     vntr_wt, sym_w, len_w = _build_allele(rd, ["X"] * 36)
@@ -238,21 +241,16 @@ def test_diploid_summary_and_exploratory_stratum_and_dispersion_qc(rd: RepeatDic
     )
     summary = summarize_diploid_frameshift([res_wt, res_mut], record_ids=["allele_1", "allele_2"])
     assert summary["produces_muc1_fs"] is True
+    assert summary["ptc_status"] == "canonical_muc1_fs_ptc"
     assert summary["wt_allele_repeats"] == 45
     assert summary["mut_allele_repeats"] == 60
     assert summary["mutant_allele_repeats"] == 60
     assert summary["muc1_fs_translated_aa"] == 831
     assert summary["exploratory_research_use_only"] is True
+    assert all("dispersion" not in k for k in summary)
     assert exploratory_stratum_780(831, True) == ">780aa"
     assert exploratory_stratum_780(780, True) == "<=780aa"
     assert exploratory_stratum_780(0, False) is None
-
-    tight = localization_dispersion_qc([20, 20, 20, 21, 20, 19], consensus_repeat_index=20)
-    assert tight["status"] == "tight" and tight["dispersed"] is False
-    assert tight["within_1_unit_fraction"] == 1.0
-    wide = localization_dispersion_qc([10, 15, 20, 25, 30], consensus_repeat_index=20)
-    assert wide["status"] == "dispersed" and wide["dispersed"] is True
-    assert localization_dispersion_qc([])["status"] == "unavailable"
     assert dna_to_protein("ATGGCTTAA") == "MA"
     assert reading_frame_shift_label(-1) == "+2_mod3"
     assert reading_frame_shift_label(-5) == "+1_mod3"
@@ -334,3 +332,164 @@ def test_exact_dp_segmentation_not_hijacked_by_repeat7_and_matches_closest_repea
         assert raw.total_vntr_units == exact.total_vntr_units == len(symbols), mut_name
         assert raw.frameshift_repeat_index == exact.frameshift_repeat_index == 11, mut_name
         assert raw.muc1_fs_translated_aa == exact.muc1_fs_translated_aa, mut_name
+
+
+def test_short_right_flank_guard_returns_unassessable_status(rd: RepeatDictionary) -> None:
+    assert MUC1FS_MIN_RIGHT_FLANK_BP == 95
+    dupc = apply_mutation(rd.repeats["X"], rd.mutations["dupC"]["changes"])
+    vntr, symbols, lengths = _build_allele(rd, ["X"] * 20, mut_pos_1based=12, mut_seq=dupc)
+
+    for flank_len in (0, 20, 94):
+        res = analyze_exon2_frameshift(
+            vntr,
+            rd.flanking_right[:flank_len],
+            repeat_symbols=symbols,
+            repeat_lengths=lengths,
+            repeats_dict=rd.repeats,
+            mutated_repeat_index=12,
+        )
+        assert res.reading_frame_shift == "+1_mod3"
+        assert res.ptc_status == "unassessable_short_right_flank"
+        assert res.ptc_in_exon2 is False
+        assert res.ptc_offset_post_vntr_bp is None
+        assert res.premature_stop_before_canonical_ptc is False
+        assert res.has_canonical_muc1_fs_tail is False
+        assert res.produces_muc1_fs is False
+        assert res.frameshift_repeat_index == 12
+
+    exact_95 = analyze_exon2_frameshift(
+        vntr,
+        rd.flanking_right[:95],
+        repeat_symbols=symbols,
+        repeat_lengths=lengths,
+        repeats_dict=rd.repeats,
+        mutated_repeat_index=12,
+    )
+    assert exact_95.ptc_status == "canonical_muc1_fs_ptc"
+    assert exact_95.ptc_in_exon2 is True
+    assert exact_95.ptc_offset_post_vntr_bp == 92
+    assert exact_95.produces_muc1_fs is True
+
+    wt_vntr, wt_sym, wt_len = _build_allele(rd, ["X"] * 10)
+    wt_short = analyze_exon2_frameshift(
+        wt_vntr,
+        rd.flanking_right[:50],
+        repeat_symbols=wt_sym,
+        repeat_lengths=wt_len,
+        repeats_dict=rd.repeats,
+    )
+    assert wt_short.reading_frame_shift == "in_frame"
+    assert wt_short.ptc_status == "unassessable_short_right_flank"
+    assert wt_short.ptc_offset_post_vntr_bp is None
+
+
+def test_compound_cis_minus1_plus_minus1_reconciles_frameshift_flags(rd: RepeatDictionary) -> None:
+    x = rd.repeats["X"]
+    del_c = x[:58] + x[59:]  # -1 bp (+2_mod3)
+    del_g = x[:25] + x[26:]  # -1 bp (+2_mod3)
+    _, symbols, _ = _build_allele(rd, ["X"] * 20)
+    seqs = [rd.repeats[s] for s in symbols]
+    seqs[9] = del_c
+    seqs[14] = del_g
+    vntr_mut = "".join(seqs)
+    vntr_wt, _, _ = _build_allele(rd, ["X"] * 15)
+
+    cls_mut = classify_sequence(vntr_mut, rd)
+    cls_wt = classify_sequence(vntr_wt, rd)
+
+    assert cls_mut["reading_frame_shift"] == "+1_mod3"
+    assert cls_mut["compound_muc1_fs"] is True
+    assert cls_mut["compound_frameshift_review"] is True
+    assert cls_mut["cis_frame_concordant"] is True
+    assert cls_mut["ptc_status"] == "canonical_muc1_fs_ptc"
+
+    mfs = cls_mut["muc1_fs"]
+    assert mfs["reading_frame_shift"] == "+1_mod3"
+    assert mfs["produces_muc1_fs"] is True
+    assert mfs["ptc_in_exon2"] is True
+    assert mfs["ptc_offset_post_vntr_bp"] == 92
+    assert mfs["ptc_status"] == "canonical_muc1_fs_ptc"
+    assert mfs["compound_muc1_fs"] is True
+    assert mfs["compound_frameshift_review"] is True
+    assert mfs["cis_indel_count"] == 2
+    assert mfs["cis_net_indel_bp"] == -2
+    assert mfs["cis_frame_concordant"] is True
+    assert mfs["frameshift_repeat_index"] == 15
+    assert mfs["muc1_fs_vntr_aa"] > 0
+    assert mfs["muc1_fs_repeat_count"] > 0
+    assert mfs["exploratory_research_use_only"] is True
+
+    muts = cls_mut["mutations_detected"]
+    assert len(muts) == 2
+    assert [m["cumulative_net_indel_bases"] for m in muts] == [-1, -2]
+    assert [m["cumulative_reading_frame_shift"] for m in muts] == ["+2_mod3", "+1_mod3"]
+    for mut in muts:
+        assert mut["frameshift"] is True
+        assert mut["event_reading_frame_shift"] == "+2_mod3"
+        assert mut["reading_frame_shift"] == "+1_mod3"
+        assert mut["produces_muc1_fs"] is True
+        assert mut["compound_muc1_fs"] is True
+        assert mut["compound_frameshift_review"] is True
+        assert mut["ptc_status"] == "canonical_muc1_fs_ptc"
+
+    summary = {
+        "classifications": {
+            "allele_1": {
+                "structure": cls_wt["structure"],
+                "mutations": [],
+                "muc1_fs": cls_wt["muc1_fs"],
+            },
+            "allele_2": {"structure": cls_mut["structure"], "mutations": muts, "muc1_fs": mfs},
+        }
+    }
+    fs_sum = summarize_summary_muc1_fs(summary)
+    assert fs_sum is not None
+    assert fs_sum["primary_allele"] == "allele_2"
+    assert fs_sum["produces_muc1_fs"] is True
+    assert fs_sum["reading_frame_shift"] == "+1_mod3"
+    assert fs_sum["compound_muc1_fs"] is True
+    assert fs_sum["compound_frameshift_review"] is True
+    assert fs_sum["cis_indel_count"] == 2
+    assert fs_sum["cis_net_indel_bp"] == -2
+    assert fs_sum["cis_frame_concordant"] is True
+    assert fs_sum["ptc_status"] == "canonical_muc1_fs_ptc"
+    assert fs_sum["exploratory_research_use_only"] is True
+    assert all("dispersion" not in k for k in fs_sum)
+
+
+def test_compound_cis_short_flank_and_single_plus_benign_edges(rd: RepeatDictionary) -> None:
+    from dataclasses import replace
+
+    x = rd.repeats["X"]
+    del_c = x[:58] + x[59:]
+    del_g = x[:25] + x[26:]
+    _, symbols, _ = _build_allele(rd, ["X"] * 20)
+    seqs = [rd.repeats[s] for s in symbols]
+    seqs[9] = del_c
+    seqs[14] = del_g
+    short_rd = replace(rd, flanking_right=rd.flanking_right[:60])
+    cls_short = classify_sequence("".join(seqs), short_rd)
+    assert cls_short["reading_frame_shift"] == "+1_mod3"
+    assert cls_short["ptc_status"] == "unassessable_short_right_flank"
+    assert cls_short["muc1_fs"]["produces_muc1_fs"] is False
+    assert cls_short["muc1_fs"]["ptc_offset_post_vntr_bp"] is None
+    assert cls_short["compound_muc1_fs"] is False
+    assert cls_short["compound_frameshift_review"] is True
+    for mut in cls_short["mutations_detected"]:
+        assert mut["reading_frame_shift"] == "+1_mod3"
+        assert mut["produces_muc1_fs"] is False
+        assert mut["compound_muc1_fs"] is False
+        assert mut["compound_frameshift_review"] is True
+        assert mut["ptc_status"] == "unassessable_short_right_flank"
+
+    # Single dupC (+1) + benign in-frame (+3) must NOT trigger compound flags.
+    dupc = apply_mutation(x, rd.mutations["dupC"]["changes"])
+    ins_ccc = apply_mutation(x, rd.mutations["insCCC_benign"]["changes"])
+    seqs_benign = [rd.repeats[s] for s in symbols]
+    seqs_benign[9] = dupc
+    seqs_benign[14] = ins_ccc
+    cls_benign = classify_sequence("".join(seqs_benign), rd)
+    assert cls_benign["muc1_fs"]["produces_muc1_fs"] is True
+    assert cls_benign["muc1_fs"]["cis_indel_count"] == 1
+    assert cls_benign["compound_muc1_fs"] is False
+    assert cls_benign["compound_frameshift_review"] is False
