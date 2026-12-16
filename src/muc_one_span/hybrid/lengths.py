@@ -8,6 +8,8 @@ it in explicitly, so this module has no biological or tuning constant of its own
 from __future__ import annotations
 
 import math
+import statistics
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -47,6 +49,7 @@ class LengthModel:
     unassigned: list[SpanRead]
     total: int
     dimer_products: list[SpanRead] = field(default_factory=list)
+    slippage_products: list[SpanRead] = field(default_factory=list)
 
     @property
     def unassigned_fraction(self) -> float:
@@ -61,6 +64,10 @@ class LengthModel:
         return len(self.dimer_products) / self.total if self.total else 0.0
 
     @property
+    def slippage_product_fraction(self) -> float:
+        return len(self.slippage_products) / self.total if self.total else 0.0
+
+    @property
     def gate_relevant_rejections(self) -> list[dict[str, Any]]:
         """Rejected candidates that may be a real allele (not smear or single-read noise)."""
         return [r for r in self.rejected if r["reason"] in GATE_RELEVANT_REJECTIONS]
@@ -73,20 +80,25 @@ def window_bp(length_bp: float, settings: HybridSettings, unit_bp: int) -> float
 
 def _density(lengths: list[float], settings: HybridSettings) -> tuple[list[float], list[float]]:
     """Gaussian kernel density on a settings-scaled grid; bandwidth grows with length."""
+    if not lengths:
+        return [], []
     margin = settings.kde_grid_margin_bp
     step = settings.kde_grid_step_bp
     lo, hi = min(lengths) - margin, max(lengths) + margin
-    grid = [lo + step * i for i in range(int((hi - lo) / step))]
-    dens = [0.0] * len(grid)
-    for value in lengths:
+    n_grid = int((hi - lo) / step)
+    if n_grid <= 0:
+        return [], []
+    grid = [lo + step * i for i in range(n_grid)]
+    dens = [0.0] * n_grid
+    for value, weight in Counter(lengths).items():
         bw = settings.kde_bandwidth_base_bp + settings.kde_bandwidth_per_bp * value
         reach = settings.kde_kernel_truncation_bw * bw
         first = max(0, int((value - reach - lo) / step))
-        last = min(len(grid), int((value + reach - lo) / step) + 1)
+        last = min(n_grid, int((value + reach - lo) / step) + 1)
         for i in range(first, last):
             # -0.5 * z**2 is the fixed Gaussian kernel exponent (defines the kernel
             # shape, not a tunable), so it stays a literal per the normal-density formula.
-            dens[i] += math.exp(-0.5 * ((grid[i] - value) / bw) ** 2)
+            dens[i] += weight * math.exp(-0.5 * ((grid[i] - value) / bw) ** 2)
     return grid, dens
 
 
@@ -167,6 +179,8 @@ class _Selection(NamedTuple):
 
 def _select(lengths: list[float], settings: HybridSettings, unit_bp: int) -> _Selection:
     """Pick up to two allele peaks from the length KDE; every other maximum is rejected."""
+    if not lengths:
+        return _Selection([], {}, [])
     grid, dens = _density(lengths, settings)
     maxima = [
         i for i in range(1, len(grid) - 1) if dens[i] >= dens[i - 1] and dens[i] > dens[i + 1]
@@ -177,6 +191,14 @@ def _select(lengths: list[float], settings: HybridSettings, unit_bp: int) -> _Se
     for i in maxima:  # keep maxima at least ~peak_min_separation_units apart (stay separable)
         if all(abs(grid[i] - c) >= min_sep for c in centers):
             centers.append(grid[i])
+    if not centers:
+        # Degenerate flat/zero-margin grid (e.g. kde_grid_margin_bp=0 with equal lengths).
+        fallback = (
+            grid[max(range(len(grid)), key=lambda i: dens[i])]
+            if grid
+            else float(statistics.median(lengths))
+        )
+        centers = [fallback]
     support = {c: _count_within(lengths, c, window_bp(c, settings, unit_bp)) for c in centers}
     top = max(centers, key=lambda c: support[c])
     # Below-top smear region: from the shortest observable span to just below the top peak.
@@ -184,10 +206,14 @@ def _select(lengths: list[float], settings: HybridSettings, unit_bp: int) -> _Se
         min(min(lengths), settings.min_span_units * unit_bp),
         top - settings.smear_short_product_units * unit_bp,
     )
+    # Only candidates actually subjected to smear_test join the Bonferroni family.
     n_tests = sum(
         1
         for c in centers
-        if c != top and c < region[1] and support[c] > settings.rejected_peak_noise_reads
+        if c != top
+        and c < region[1]
+        and support[c] > settings.rejected_peak_noise_reads
+        and not smear_guarded(support[c], support[top], settings)
     )
     kept: list[float] = [top]
     rejected: list[tuple[float, dict[str, Any]]] = []
@@ -276,6 +302,8 @@ def _without_dimers(
         return spans, sel, call
     dimer_ids = {id(s) for s in call.reads}
     rest = [s for s in spans if id(s) not in dimer_ids]
+    if not rest:
+        return spans, sel, DimerCall([], [], [])
     refit = _select([float(s.length) for s in rest], settings, unit)
     new_peak = any(not _near(c, sel.kept, settings, unit) for c in refit.kept)
     lost_parent = any(not _near(p, refit.kept, settings, unit) for p in call.parents)
@@ -298,11 +326,13 @@ def fit_length_model(
     total = len(spans)
     sel = _select([float(s.length) for s in spans], settings, unit_bp)
     dimers = DimerCall([], [], [])
-    if settings.dimer_recognition:
+    if settings.dimer_recognition and sel.kept:
         spans, sel, dimers = _without_dimers(spans, sel, settings, anchors)
     if settings.smear_test_inter_allele:
         _inter_allele_smear(sel, [float(s.length) for s in spans], settings, unit_bp)
     rejected = [entry for _, entry in sel.rejected] + dimers.entries
+    if not sel.kept:
+        return LengthModel([], rejected, [], list(spans), total, dimers.reads)
     peaks = [LengthPeak(c, sel.support[c]) for c in sorted(sel.kept)]
     short_products: list[SpanRead] = []
     unassigned: list[SpanRead] = []

@@ -218,11 +218,29 @@ def test_hybrid_phase_tunables_default_unchanged() -> None:
         ("igv_gene_margin_bp", -1),
         ("igv_max_reads_per_allele", 0),
         ("igv_gene_annotation", ""),
+        ("slippage_recognition", 1),
+        ("slippage_max_parent_frac_minus1", -0.1),
+        ("slippage_max_parent_frac_minus1", 1.5),
+        ("slippage_max_parent_frac_minus2", 0.5),
+        ("slippage_max_parent_frac_plus1", -0.1),
+        ("slippage_verify_max_reads", 0),
+        ("slippage_min_concordance", 1.5),
     ],
 )
 def test_hybrid_rejects_invalid(field: str, value: object) -> None:
     with pytest.raises(ValueError, match=f"hybrid.{field}"):
         HybridSettings(**{field: value})  # type: ignore[arg-type]
+
+
+def test_hybrid_slippage_defaults() -> None:
+    h = DEFAULT_SETTINGS.hybrid
+    assert h.slippage_recognition is True
+    assert (
+        h.slippage_max_parent_frac_minus1,
+        h.slippage_max_parent_frac_minus2,
+        h.slippage_max_parent_frac_plus1,
+    ) == (0.25, 0.08, 0.05)
+    assert (h.slippage_verify_max_reads, h.slippage_min_concordance) == (40, 0.90)
 
 
 @pytest.mark.parametrize(("field", "value"), [("engine", "assembly"), ("assay", "wgs")])
