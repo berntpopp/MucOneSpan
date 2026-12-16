@@ -278,6 +278,8 @@
               {% if m.get("ptc_offset_post_vntr_bp") is not none %}
                 <br><small style="color:var(--fg-muted);">Exon-2 PTC ({{ "+" if m.get("ptc_offset_post_vntr_bp") >= 0 else "" }}{{ m.get("ptc_offset_post_vntr_bp") }} bp)</small>
               {% endif %}
+            {% elif m.get("ptc_status") == "unassessable_short_right_flank" %}
+              <span class="badge badge-warning">Unassessable (short right flank)</span>
             {% elif m.get("reading_frame_shift") == "+2_mod3" %}
               <span class="badge badge-warning">Non-MUC1-fs (-1/+2)</span>
             {% elif m.get("premature_stop_before_canonical_ptc") %}
