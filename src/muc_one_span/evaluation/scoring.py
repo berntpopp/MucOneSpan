@@ -7,10 +7,11 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Any
 
+from muc_one_span.muc1_fs import exploratory_stratum_780
 from muc_one_span.version import __version__
 
 from .matching import match_alleles
-from .models import Event, PredictedAllele, RunObservation, TruthSample
+from .models import Event, PredictedAllele, RunObservation, TruthHaplotype, TruthSample
 
 SCHEMA_VERSION = 1
 SCORING_POLICY = {
@@ -43,6 +44,175 @@ def _ratio(numerator: int, denominator: int) -> dict[str, Any]:
         "numerator": numerator,
         "denominator": denominator,
         "value": numerator / denominator if denominator else None,
+    }
+
+
+def _truth_fs_pos(hap: TruthHaplotype) -> int | None:
+    if isinstance(hap.muc1_fs, dict):
+        if hap.muc1_fs.get("produces_muc1_fs") is True and isinstance(
+            hap.muc1_fs.get("frameshift_repeat_index"), int
+        ):
+            return int(hap.muc1_fs["frameshift_repeat_index"])
+        return None
+    fs = [
+        e
+        for e in hap.events
+        if e.mutation_type != "benign_inframe"
+        and e.reading_frame_shift not in ("in_frame", "+2_mod3")
+        and e.produces_muc1_fs is not False
+        and isinstance(e.repeat_index, int)
+    ]
+    return int(fs[0].repeat_index) if len(fs) == 1 and fs[0].repeat_index is not None else None
+
+
+def _pred_fs_pos(pred: PredictedAllele) -> int | None:
+    if isinstance(pred.muc1_fs, dict):
+        if pred.muc1_fs.get("produces_muc1_fs") is True and isinstance(
+            pred.muc1_fs.get("frameshift_repeat_index"), int
+        ):
+            return int(pred.muc1_fs["frameshift_repeat_index"])
+        return None
+    fs = [
+        e
+        for e in pred.events
+        if e.frameshift
+        and e.reading_frame_shift != "+2_mod3"
+        and e.produces_muc1_fs is not False
+        and isinstance(e.repeat_index, int)
+    ]
+    return int(fs[0].repeat_index) if len(fs) == 1 and fs[0].repeat_index is not None else None
+
+
+def _muc1_fs_aa(muc1_fs: dict[str, Any] | None) -> int | None:
+    if isinstance(muc1_fs, dict) and muc1_fs.get("produces_muc1_fs") is True:
+        val = muc1_fs.get("muc1_fs_translated_aa")
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _pair_muc1_fs_details(t: TruthHaplotype, p: PredictedAllele, count_err: int) -> dict[str, Any]:
+    t_pos, p_pos = _truth_fs_pos(t), _pred_fs_pos(p)
+    pos_err = (p_pos - t_pos) if (t_pos is not None and p_pos is not None) else None
+    t_aa, p_aa = _muc1_fs_aa(t.muc1_fs), _muc1_fs_aa(p.muc1_fs)
+    aa_err = (p_aa - t_aa) if (t_aa is not None and p_aa is not None) else None
+    t_stratum = exploratory_stratum_780(t_aa, t_aa is not None)
+    p_stratum = exploratory_stratum_780(p_aa, p_aa is not None)
+    stratum_concordant: bool | None = (t_stratum == p_stratum) if t_stratum is not None else None
+    return {
+        "truth_frameshift_repeat_index": t_pos,
+        "predicted_frameshift_repeat_index": p_pos,
+        "frameshift_pos_error_units": pos_err,
+        "truth_muc1_fs_translated_aa": t_aa,
+        "predicted_muc1_fs_translated_aa": p_aa,
+        "muc1_fs_aa_error": aa_err,
+        "truth_exploratory_stratum_780": t_stratum,
+        "predicted_exploratory_stratum_780": p_stratum,
+        "exploratory_stratum_780_concordant": stratum_concordant,
+        "wt_allele_length_error_units": count_err if not t.events else None,
+    }
+
+
+def _conservative_sample_muc1_fs(
+    truth: TruthSample, alternatives: Sequence[dict[str, Any]]
+) -> dict[str, Any]:
+    """Summarize continuous MUC1-fs metrics conservatively across optimal assignment ties."""
+    assessable_stratum = sum(_muc1_fs_aa(h.muc1_fs) is not None for h in truth.haplotypes)
+    alt_pos: list[list[int]] = []
+    alt_aa: list[list[int]] = []
+    alt_wt: list[list[int]] = []
+    alt_called: list[int] = []
+    alt_concordant: list[int] = []
+    for alt in alternatives:
+        pos_errs = [
+            int(pair["frameshift_pos_error_units"])
+            for pair in alt["pairs"]
+            if pair["frameshift_pos_error_units"] is not None
+        ]
+        aa_errs = [
+            int(pair["muc1_fs_aa_error"])
+            for pair in alt["pairs"]
+            if pair["muc1_fs_aa_error"] is not None
+        ]
+        wt_errs = [
+            int(pair["wt_allele_length_error_units"])
+            for pair in alt["pairs"]
+            if pair["wt_allele_length_error_units"] is not None
+        ]
+        called = sum(
+            pair["truth_exploratory_stratum_780"] is not None
+            and pair["predicted_exploratory_stratum_780"] is not None
+            for pair in alt["pairs"]
+        )
+        concordant = sum(
+            pair["exploratory_stratum_780_concordant"] is True for pair in alt["pairs"]
+        )
+        alt_pos.append(pos_errs)
+        alt_aa.append(aa_errs)
+        alt_wt.append(wt_errs)
+        alt_called.append(called)
+        alt_concordant.append(concordant)
+    # Conservative tie-breaking: pick the optimal assignment with largest total absolute error.
+    worst_pos = max(alt_pos, key=lambda xs: (sum(abs(x) for x in xs), -len(xs)), default=[])
+    worst_aa = max(alt_aa, key=lambda xs: (sum(abs(x) for x in xs), -len(xs)), default=[])
+    worst_wt = max(alt_wt, key=lambda xs: (sum(abs(x) for x in xs), -len(xs)), default=[])
+    return {
+        "exploratory_research_use_only": True,
+        "frameshift_pos_errors_units": worst_pos,
+        "frameshift_pos_abs_errors_units": [abs(x) for x in worst_pos],
+        "muc1_fs_aa_errors": worst_aa,
+        "muc1_fs_aa_abs_errors": [abs(x) for x in worst_aa],
+        "exploratory_stratum_780_assessable": assessable_stratum,
+        "exploratory_stratum_780_called": min(alt_called, default=0),
+        "exploratory_stratum_780_concordant": min(alt_concordant, default=0),
+        "wt_allele_length_errors_units": worst_wt,
+        "wt_allele_length_abs_errors_units": [abs(x) for x in worst_wt],
+    }
+
+
+def _aggregate_muc1_fs(valid: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    pos_abs: list[int] = []
+    aa_abs: list[int] = []
+    wt_abs: list[int] = []
+    stratum_assessable = 0
+    stratum_called = 0
+    stratum_concordant = 0
+    for sample in valid:
+        m = sample.get("muc1_fs_metrics")
+        if not isinstance(m, dict):
+            continue
+        pos_abs.extend(int(x) for x in m.get("frameshift_pos_abs_errors_units", ()))
+        aa_abs.extend(int(x) for x in m.get("muc1_fs_aa_abs_errors", ()))
+        wt_abs.extend(int(x) for x in m.get("wt_allele_length_abs_errors_units", ()))
+        stratum_assessable += int(m.get("exploratory_stratum_780_assessable", 0))
+        stratum_called += int(m.get("exploratory_stratum_780_called", 0))
+        stratum_concordant += int(m.get("exploratory_stratum_780_concordant", 0))
+    return {
+        "exploratory_research_use_only": True,
+        "frameshift_pos_error_units": {
+            "n": len(pos_abs),
+            "mae": (sum(pos_abs) / len(pos_abs)) if pos_abs else None,
+            "max": max(pos_abs) if pos_abs else None,
+            "exact_rate": _ratio(sum(e == 0 for e in pos_abs), len(pos_abs)),
+            "within_1_unit_rate": _ratio(sum(e <= 1 for e in pos_abs), len(pos_abs)),
+        },
+        "muc1_fs_aa_error": {
+            "n": len(aa_abs),
+            "mae": (sum(aa_abs) / len(aa_abs)) if aa_abs else None,
+            "max": max(aa_abs) if aa_abs else None,
+            "within_20aa": _ratio(sum(e <= 20 for e in aa_abs), len(aa_abs)),
+            "within_40aa": _ratio(sum(e <= 40 for e in aa_abs), len(aa_abs)),
+            "within_100aa": _ratio(sum(e <= 100 for e in aa_abs), len(aa_abs)),
+        },
+        "exploratory_stratum_780_concordance": _ratio(stratum_concordant, stratum_assessable),
+        "exploratory_stratum_780_called_concordance": _ratio(stratum_concordant, stratum_called),
+        "wt_allele_length_error_units": {
+            "n": len(wt_abs),
+            "mae": (sum(wt_abs) / len(wt_abs)) if wt_abs else None,
+            "max": max(wt_abs) if wt_abs else None,
+            "exact_rate": _ratio(sum(e == 0 for e in wt_abs), len(wt_abs)),
+            "within_1_unit_rate": _ratio(sum(e <= 1 for e in wt_abs), len(wt_abs)),
+        },
     }
 
 
@@ -150,6 +320,7 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
                     "structure_exact": t.structure == p.structure,
                     "truth_structure": list(t.structure),
                     "predicted_structure": list(p.structure),
+                    **_pair_muc1_fs_details(t, p, error),
                 }
             )
         missing = [h for i, h in enumerate(truth.haplotypes) if i not in {ti for ti, _ in pairs}]
@@ -229,6 +400,7 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
         "distance_matrix": assignment.distance_matrix,
         "alternatives": alternatives,
         "metrics": bounds,
+        "muc1_fs_metrics": _conservative_sample_muc1_fs(truth, alternatives),
         "sample_alarm": positive,
         "supported_sample_alarm": supported_positive,
         "legacy_supported_sample_alarm": legacy_supported_positive,
@@ -368,6 +540,7 @@ def aggregate(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
         sum(s["mutation_positive_truth"] and s["sample_alarm"] for s in valid),
         sum(s["mutation_positive_truth"] for s in valid),
     )
+    totals["muc1_fs"] = _aggregate_muc1_fs(valid)
     return {
         "schema_version": SCHEMA_VERSION,
         "package_version": __version__,

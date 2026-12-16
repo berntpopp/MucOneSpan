@@ -290,3 +290,107 @@ def test_ambiguous_positive_is_not_removed_from_specificity_denominator():
     assert totals["normal_specificity"] == {"numerator": 1, "denominator": 2, "value": 0.5}
     assert totals["normal_confident_negative_rate"]["denominator"] == 3
     assert totals["normal_unresolved_negative_count"] == 1
+
+
+def test_continuous_muc1_fs_and_wt_length_metrics_and_stratum_concordance():
+    def _fs(pos: int, aa: int, units: int, produces: bool = True) -> dict:
+        return {
+            "produces_muc1_fs": produces,
+            "reading_frame_shift": "+1_mod3" if produces else "in_frame",
+            "frameshift_repeat_index": pos if produces else None,
+            "muc1_fs_translated_aa": aa if produces else 0,
+            "total_vntr_units": units,
+        }
+
+    # Sample 1: exact pos, +20aa error (both >780aa), WT allele exact length (0 err)
+    t1_mut = TruthHaplotype(
+        "h1", "ACGT", ("X",) * 60, (Event(20, "X", "dupC", True, True),), _fs(20, 831, 60)
+    )
+    t1_wt = TruthHaplotype("h2", "TTTT", ("X",) * 45, (), _fs(0, 0, 45, produces=False))
+    p1_mut = PredictedAllele(
+        "p1",
+        "ACGT",
+        ("X",) * 60,
+        60,
+        51,
+        (Event(20, "X", "dupC", True, True),),
+        muc1_fs=_fs(20, 851, 60),
+    )
+    p1_wt = PredictedAllele(
+        "p2", "TTTT", ("X",) * 45, 45, 36, (), muc1_fs=_fs(0, 0, 45, produces=False)
+    )
+    s1 = evaluate([t1_mut, t1_wt], [p1_mut, p1_wt])
+    assert s1["muc1_fs_metrics"]["frameshift_pos_errors_units"] == [0]
+    assert s1["muc1_fs_metrics"]["muc1_fs_aa_errors"] == [20]
+    assert s1["muc1_fs_metrics"]["wt_allele_length_errors_units"] == [0]
+    assert s1["muc1_fs_metrics"]["exploratory_stratum_780_concordant"] == 1
+
+    # Sample 2: +2u pos error, -50aa error crossing 780aa boundary (790 -> 740), WT off by +1u
+    t2_mut = TruthHaplotype(
+        "h1", "GGGG", ("X",) * 58, (Event(20, "X", "dupC", True, True),), _fs(20, 790, 58)
+    )
+    t2_wt = TruthHaplotype("h2", "CCCC", ("X",) * 50, (), _fs(0, 0, 50, produces=False))
+    p2_mut = PredictedAllele(
+        "p1",
+        "GGGG",
+        ("X",) * 58,
+        58,
+        49,
+        (Event(22, "X", "dupC", True, True),),
+        muc1_fs=_fs(22, 740, 58),
+    )
+    p2_wt = PredictedAllele(
+        "p2", "CCCC", ("X",) * 51, 51, 42, (), muc1_fs=_fs(0, 0, 51, produces=False)
+    )
+    s2 = evaluate([t2_mut, t2_wt], [p2_mut, p2_wt])
+    assert s2["muc1_fs_metrics"]["frameshift_pos_errors_units"] == [2]
+    assert s2["muc1_fs_metrics"]["muc1_fs_aa_errors"] == [-50]
+    assert s2["muc1_fs_metrics"]["wt_allele_length_errors_units"] == [1]
+    assert s2["muc1_fs_metrics"]["exploratory_stratum_780_concordant"] == 0
+
+    # Sample 3: missed carrier (no-call) still counts in exploratory_stratum_780_concordance denominator
+    s3 = evaluate([t1_mut, t1_wt], [], status="execution_failed")
+
+    totals = aggregate([s1, s2, s3])["totals"]["muc1_fs"]
+    assert totals["exploratory_research_use_only"] is True
+    assert totals["frameshift_pos_error_units"]["n"] == 2
+    assert totals["frameshift_pos_error_units"]["mae"] == 1.0
+    assert totals["frameshift_pos_error_units"]["max"] == 2
+    assert totals["frameshift_pos_error_units"]["exact_rate"]["value"] == 0.5
+    assert totals["muc1_fs_aa_error"]["n"] == 2
+    assert totals["muc1_fs_aa_error"]["mae"] == 35.0
+    assert totals["muc1_fs_aa_error"]["max"] == 50
+    assert totals["muc1_fs_aa_error"]["within_20aa"]["value"] == 0.5
+    assert totals["muc1_fs_aa_error"]["within_40aa"]["value"] == 0.5
+    assert totals["muc1_fs_aa_error"]["within_100aa"]["value"] == 1.0
+    assert totals["exploratory_stratum_780_concordance"] == {
+        "numerator": 1,
+        "denominator": 3,
+        "value": 1 / 3,
+    }
+    assert totals["exploratory_stratum_780_called_concordance"] == {
+        "numerator": 1,
+        "denominator": 2,
+        "value": 0.5,
+    }
+    assert totals["wt_allele_length_error_units"]["n"] == 2
+    assert totals["wt_allele_length_error_units"]["mae"] == 0.5
+    assert totals["wt_allele_length_error_units"]["max"] == 1
+    assert totals["wt_allele_length_error_units"]["within_1_unit_rate"]["value"] == 1.0
+
+    # Non-MUC1-fs (-1/+2) event is never marked supported
+    minus1 = Event(
+        20,
+        "X",
+        "del1",
+        frameshift=True,
+        template_match=True,
+        read_support_status="supported",
+        reading_frame_shift="+2_mod3",
+        produces_muc1_fs=False,
+    )
+    assert not minus1.supported
+    empty_muc1_fs = aggregate([])["totals"]["muc1_fs"]
+    assert empty_muc1_fs["frameshift_pos_error_units"]["mae"] is None
+    assert empty_muc1_fs["muc1_fs_aa_error"]["mae"] is None
+    assert empty_muc1_fs["exploratory_stratum_780_concordance"]["value"] is None
