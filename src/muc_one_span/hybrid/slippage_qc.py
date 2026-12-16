@@ -29,15 +29,18 @@ from typing import Any, NamedTuple
 from muc_one_span.hybrid.align import Columns
 from muc_one_span.hybrid.known_events import KnownEventSites
 from muc_one_span.hybrid.phase_sites import Site, features, site_counts
-from muc_one_span.hybrid.run_minor import CLEAN, run_minor_sites
+from muc_one_span.hybrid.run_minor import CLEAN, length_aware_share_bound, run_minor_sites
 from muc_one_span.hybrid.spans import SpanRead
 from muc_one_span.muc1_fs import segment_vntr_unit_bounds
 from muc_one_span.settings import HybridSettings
 
 SLIPPAGE_MIN_VERIFY_READS = 3
 SLIPPAGE_SMALL_SHADOW_MAX = 20
+SLIPPAGE_WIDE_RUN_ONLY_MIN = 25
 SLIPPAGE_RUN_MINOR_MIN_RATIO = 2.5
+SLIPPAGE_RUN_MINOR_STRONG_RATIO = 5.0
 SLIPPAGE_RUN_MINOR_ALPHA = 0.05
+_ISOLATED_LONG_RUN_MIN_LEN = 8  # matches run_minor._CANONICAL_EXTRAP_MAX_LEN
 _UNIT_PAD_BP = 5
 
 
@@ -111,25 +114,36 @@ def _clean_run_excess(
     meta: dict[Site, tuple[str, int]],
     clean: list[dict[Site, int]],
     settings: HybridSettings,
-) -> list[tuple[Site, int, int]]:
-    """Return ``(site, ref_len, obs_len)`` pairs whose clean minor rate exceeds peer background."""
+    *,
+    wide_only_above: int | None = None,
+) -> list[tuple[Site, int, int, float, float]]:
+    """Return ``(site, ref_len, obs_len, rate, bg)`` for clean minors exceeding peer background."""
     clean_counts: dict[Site, Counter[int]] = {site: Counter() for site in meta}
     for row in clean:
         for site, obs_len in row.items():
             clean_counts[site][obs_len] += 1
 
     clean_peers: dict[tuple[str, int, int], list[float]] = defaultdict(list)
+    base_peers: dict[tuple[str, int], list[float]] = defaultdict(list)
     clean_classes: Counter[tuple[str, int]] = Counter()
+    base_classes: Counter[str] = Counter()
     for site, (base, ref_len) in meta.items():
         c_tot = sum(clean_counts[site].values())
-        clean_classes[(base, ref_len)] += int(c_tot > 0)
+        if c_tot > 0:
+            clean_classes[(base, ref_len)] += 1
+            base_classes[base] += 1
         if c_tot >= SLIPPAGE_MIN_VERIFY_READS:
             for obs_len, cnt in clean_counts[site].items():
                 if obs_len != ref_len:
-                    clean_peers[(base, ref_len, obs_len - ref_len)].append(cnt / c_tot)
+                    rate = cnt / c_tot
+                    delta = obs_len - ref_len
+                    clean_peers[(base, ref_len, delta)].append(rate)
+                    base_peers[(base, delta)].append(rate)
 
     af_min = settings.het_af_min
-    hits: list[tuple[Site, int, int]] = []
+    bg_win = settings.phase_run_bg_window
+    wide_only = wide_only_above is not None and len(clean) >= wide_only_above
+    hits: list[tuple[Site, int, int, float, float]] = []
     for site, (base, ref_len) in meta.items():
         c_tot = sum(clean_counts[site].values())
         if c_tot < SLIPPAGE_MIN_VERIFY_READS:
@@ -137,11 +151,20 @@ def _clean_run_excess(
         floor = _minor_floor(c_tot, settings)
         n_cls = clean_classes[(base, ref_len)]
         for obs_len, cnt in clean_counts[site].items():
-            if obs_len != ref_len and cnt >= floor:
-                rate = cnt / c_tot
-                bg = _loo_peer_median(rate, clean_peers[(base, ref_len, obs_len - ref_len)], n_cls)
-                if rate >= max(SLIPPAGE_RUN_MINOR_MIN_RATIO * bg, af_min):
-                    hits.append((site, ref_len, obs_len))
+            delta = obs_len - ref_len
+            if delta == 0 or cnt < floor:
+                continue
+            if wide_only and abs(delta) <= bg_win:
+                continue
+            if n_cls < 2 and ref_len > _ISOLATED_LONG_RUN_MIN_LEN and delta < 0:
+                continue
+            rate = cnt / c_tot
+            if n_cls >= 2:
+                bg = _loo_peer_median(rate, clean_peers[(base, ref_len, delta)], n_cls)
+            else:
+                bg = _loo_peer_median(rate, base_peers[(base, delta)], base_classes[base])
+            if rate >= max(SLIPPAGE_RUN_MINOR_MIN_RATIO * bg, af_min):
+                hits.append((site, ref_len, obs_len, rate, bg))
     return hits
 
 
@@ -153,8 +176,8 @@ def _small_or_impure_run_hit(
     impure: list[dict[Site, int]],
     settings: HybridSettings,
 ) -> bool:
-    """Peer-normalized minor-run check for clean run excess (any depth) and length-changing impure runs."""
-    if _clean_run_excess(meta, clean, settings):
+    """Peer-normalized minor-run check for clean run excess and length-changing impure runs."""
+    if _clean_run_excess(meta, clean, settings, wide_only_above=SLIPPAGE_WIDE_RUN_ONLY_MIN):
         return True
 
     clean_totals = Counter(site for row in clean for site in row)
@@ -180,23 +203,31 @@ def _small_or_impure_run_hit(
         )
 
     impure_peers: dict[tuple[str, int], list[float]] = defaultdict(list)
+    base_impure_peers: dict[str, list[float]] = defaultdict(list)
     bounded_classes: Counter[tuple[str, int]] = Counter()
+    base_bounded: Counter[str] = Counter()
     per_site: list[tuple[str, int, int, int]] = []
     for site, (base, ref_len) in meta.items():
         i_tot = impure_counts.get(site, 0)
         b_tot = clean_totals.get(site, 0) + raw_impure_counts.get(site, 0)
         per_site.append((base, ref_len, i_tot, b_tot))
-        bounded_classes[(base, ref_len)] += int(b_tot > 0)
+        if b_tot > 0:
+            bounded_classes[(base, ref_len)] += 1
+            base_bounded[base] += 1
         if b_tot >= SLIPPAGE_MIN_VERIFY_READS and i_tot:
-            impure_peers[(base, ref_len)].append(i_tot / b_tot)
+            rate = i_tot / b_tot
+            impure_peers[(base, ref_len)].append(rate)
+            base_impure_peers[base].append(rate)
 
     af_min = settings.het_af_min
     for base, ref_len, i_tot, b_tot in per_site:
         if b_tot >= SLIPPAGE_MIN_VERIFY_READS and i_tot >= _minor_floor(b_tot, settings):
             rate = i_tot / b_tot
-            bg = _loo_peer_median(
-                rate, impure_peers[(base, ref_len)], bounded_classes[(base, ref_len)]
-            )
+            n_cls = bounded_classes[(base, ref_len)]
+            if n_cls >= 2:
+                bg = _loo_peer_median(rate, impure_peers[(base, ref_len)], n_cls)
+            else:
+                bg = _loo_peer_median(rate, base_impure_peers[base], base_bounded[base])
             if rate >= max(SLIPPAGE_RUN_MINOR_MIN_RATIO * bg, af_min):
                 return True
     return False
@@ -254,6 +285,13 @@ def _shifted_band_frameshift_hit(
         return any(abs(rep - bi) <= 1 for bi in benign_repeats)
 
     # 1. Insertion slots (dupA, ins16bp, ins25bp, insA_pos54) and multi-base deletions (delGCCCA, del18_31).
+    del_cols = {
+        pos
+        for (kind, pos), c in counts.items()
+        if kind == "col"
+        and (tot := sum(c.values())) >= SLIPPAGE_MIN_VERIFY_READS
+        and c.get("-", 0) >= _minor_floor(tot, settings)
+    }
     for (kind, pos), c in counts.items():
         tot = sum(c.values())
         if tot < SLIPPAGE_MIN_VERIFY_READS:
@@ -264,11 +302,18 @@ def _shifted_band_frameshift_hit(
             delta = med_carrier_unit_delta(pos, idxs)
             if delta > 0 and delta % 3 != 0 and not near_benign(pos):
                 return True
-        elif kind == "col" and c.get("-", 0) >= floor:
+        elif kind == "col" and pos in del_cols:
             idxs = [i for i, row in enumerate(feats) if row.get(("col", pos)) == "-"]
             delta = med_carrier_unit_delta(pos, idxs)
-            if delta <= -2 and delta % 3 != 0 and not near_benign(pos):
+            if (
+                delta <= -2
+                and delta % 3 != 0
+                and (delta <= -4 or (pos - 1) in del_cols or (pos + 1) in del_cols)
+                and not near_benign(pos)
+            ):
                 return True
+
+    band_floor = _minor_floor(len(clean), settings)
 
     # 2. Length-changing bounded-impure runs (insG, delinsAT, insG_pos54).
     impure_counts = Counter(site for row in impure for site in row)
@@ -278,9 +323,7 @@ def _shifted_band_frameshift_hit(
     for site, (_base, rlen) in meta.items():
         i_tot = impure_counts.get(site, 0)
         b_tot = clean_totals.get(site, 0) + i_tot
-        if b_tot < SLIPPAGE_MIN_VERIFY_READS or i_tot < _minor_floor(b_tot, settings):
-            continue
-        if near_benign(site[1]):
+        if b_tot < SLIPPAGE_MIN_VERIFY_READS or i_tot < band_floor or near_benign(site[1]):
             continue
         idxs = _impure_frameshift_idxs(
             projs,
@@ -291,9 +334,9 @@ def _shifted_band_frameshift_hit(
             run_after.get(site[1]),
             run_before.get(site[1] + rlen),
         )
-        if len(idxs) >= _minor_floor(b_tot, settings):
+        if len(idxs) >= band_floor:
             delta = med_carrier_unit_delta(site[1], idxs)
-            if delta != 0 and delta % 3 != 0:
+            if delta > 0 and delta % 3 != 0:
                 return True
 
     # 3. Clean run lengthenings (+1 mod 3) via strand-aware run_minor_sites or shared peer-excess check.
@@ -310,12 +353,32 @@ def _shifted_band_frameshift_hit(
                 if delta > 0 and delta % 3 != 0:
                     return True
 
-    for site, ref_len, obs_len in _clean_run_excess(meta, clean, settings):
-        if obs_len > ref_len and (obs_len - ref_len) % 3 != 0 and not near_benign(site[1]):
-            idxs = [i for i, row in enumerate(clean) if row.get(site) == obs_len]
-            delta = med_carrier_unit_delta(site[1], idxs)
-            if delta > 0 and delta % 3 != 0:
-                return True
+    for site, ref_len, obs_len, rate, bg in _clean_run_excess(meta, clean, settings):
+        if obs_len <= ref_len or (obs_len - ref_len) % 3 == 0 or near_benign(site[1]):
+            continue
+        idxs = [i for i, row in enumerate(clean) if row.get(site) == obs_len]
+        if len(idxs) < band_floor:
+            continue
+        if (
+            len(clean) >= SLIPPAGE_WIDE_RUN_ONLY_MIN
+            and obs_len - ref_len <= settings.phase_run_bg_window
+        ):
+            bnd = length_aware_share_bound(
+                clean,
+                strands,
+                meta,
+                site,
+                (ref_len, obs_len),
+                settings.phase_run_minor_alpha,
+                settings,
+            )
+            if (
+                bnd is None or bnd < settings.phase_run_minor_min_share
+            ) and rate < SLIPPAGE_RUN_MINOR_STRONG_RATIO * max(bg, 0.02):
+                continue
+        delta = med_carrier_unit_delta(site[1], idxs)
+        if delta > 0 and delta % 3 != 0:
+            return True
     return False
 
 

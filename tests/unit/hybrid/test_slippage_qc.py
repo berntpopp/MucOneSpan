@@ -8,13 +8,15 @@ from dataclasses import replace
 import pytest
 
 from muc_one_span.config import apply_mutation
+from muc_one_span.hybrid.align import Columns, global_columns
 from muc_one_span.hybrid.known_events import known_event_sites
 from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
 from muc_one_span.hybrid.polish import _runs
 from muc_one_span.hybrid.slippage import recognise_slippage
-from muc_one_span.hybrid.slippage_qc import shadow_heterogeneity
+from muc_one_span.hybrid.slippage_qc import _run_span_len, shadow_heterogeneity
 from muc_one_span.hybrid.spans import Anchors, SpanRead, categorize_reads
 from muc_one_span.settings import HybridSettings
+from tests.unit.hybrid import run_minor_synth as rms
 from tests.unit.hybrid import synth
 from tests.unit.hybrid.synth import LAYOUT
 
@@ -299,6 +301,42 @@ def test_round3_wt_ont_and_hifi_70_read_shadows_pass_cleanly() -> None:
     )
     assert c_ont.relabeled == 1 and not m_ont.gate_relevant_rejections
 
+    # Round 4 #1: realistic all-length ONT stutter (G4@178, C4, C6, C7) on WT and benign C10 n=60.
+    rng_r4 = random.Random(801)
+    rms_wt = categorize_reads(
+        [rms.read(wt_m1, "ont", rng_r4, f"wt60_{i}") for i in range(60)], ANCH, S
+    ).spanning
+    m_r4_wt = _shadow_model(parent_seq, parent_reads, rms_wt, len(wt_m1), 34)
+    c_r4_wt = recognise_slippage(
+        m_r4_wt,
+        parent_reads + rms_wt,
+        S,
+        UNIT,
+        repeat_dict=synth.RD,
+        parent_consensuses={0: [parent_seq]},
+    )
+    assert c_r4_wt.relabeled == 1 and not m_r4_wt.gate_relevant_rejections
+
+    c10_unit = apply_mutation(synth.RD.repeats["X"], synth.RD.mutations["insCCC_benign"]["changes"])
+    inner_c10 = [*inner[:11], c10_unit, *inner[12:]]
+    pseq_c10 = synth.allele(inner_c10)
+    m1_c10 = synth.allele(inner_c10[:-1])
+    pr_c10 = _spans_from_seq(pseq_c10, 400, seed=533)
+    rng_c10 = random.Random(801)
+    rms_c10 = categorize_reads(
+        [rms.read(m1_c10, "ont", rng_c10, f"c10_{i}") for i in range(60)], ANCH, S
+    ).spanning
+    m_c10 = _shadow_model(pseq_c10, pr_c10, rms_c10, len(m1_c10), 34)
+    c_c10 = recognise_slippage(
+        m_c10,
+        pr_c10 + rms_c10,
+        S,
+        UNIT,
+        repeat_dict=synth.RD,
+        parent_consensuses={0: [pseq_c10]},
+    )
+    assert c_c10.relabeled == 1 and not m_c10.gate_relevant_rejections
+
 
 def test_round3_small_shifted_flank_insg_and_stuttered_del18_31_fail_closed() -> None:
     """Round 3 #2: 4/14 shifted flank insG and skewed ONT C7->C6 del18_31 must both fail closed."""
@@ -376,6 +414,122 @@ def test_round3_small_shifted_flank_insg_and_stuttered_del18_31_fail_closed() ->
         wt_m1, wt_stut + del_stut, S, UNIT, known=known, repeat_seqs=rseqs, allow_col_snps=True
     )
     assert het_del.col_hits > 2 and het_del.flagged
+
+
+def test_round4_wt_ont_saturating_shifted_flank_and_clean_excess_coverage() -> None:
+    """Round 4 #2/#3: pure WT ont_saturating shifted flank stays clean; shifted dupC/insCCCC fail closed."""
+    inner = _rich_inner(51)  # 60u total
+    parent_seq = synth.allele(inner)
+    wt_m1 = synth.allele(inner[:-1])
+    known = known_event_sites(synth.RD, S)
+    rseqs = set(synth.RD.repeats.values())
+
+    # (a) Pure WT ont_saturating shifted -1u flank band (n=50) must NOT false-flag E2E.
+    rng_sat = random.Random(2000)
+    flank_sat = categorize_reads(
+        [
+            rms.read(
+                synth.allele(inner[: (d := rng_sat.randrange(5, 45))] + inner[d + 1 :]),
+                "ont_saturating",
+                rng_sat,
+                f"sat_{i}",
+            )
+            for i in range(50)
+        ],
+        ANCH,
+        S,
+    ).spanning
+    p_reads = _spans_from_seq(parent_seq, 400, seed=900)
+    all_sat = p_reads + flank_sat
+    m_sat = LengthModel(
+        peaks=[LengthPeak(float(len(parent_seq)), len(all_sat), list(all_sat))],
+        rejected=[],
+        short_products=[],
+        unassigned=[],
+        total=len(all_sat),
+    )
+    recognise_slippage(
+        m_sat, all_sat, S, UNIT, repeat_dict=synth.RD, parent_consensuses={0: [parent_seq]}
+    )
+    assert not any(r.get("flank_subclone") for r in m_sat.rejected)
+
+    # (b) 4/14 small shifted flank dupC exercises _shifted_band_frameshift_hit's _clean_run_excess path.
+    rng_s = random.Random(4000)
+    wt_10 = [
+        _spans_from_seq(
+            synth.allele(inner[: (d := rng_s.randrange(5, 45))] + inner[d + 1 :]),
+            1,
+            seed=4100 + i,
+        )[0]
+        for i in range(10)
+    ]
+    u_dup = [synth.RD.repeats[u] for u in [*synth.PRE, *inner[:-1], *synth.POST]]
+    u_dup[len(synth.PRE) + 20] = apply_mutation(
+        synth.RD.repeats["X"], synth.RD.mutations["dupC"]["changes"]
+    )
+    dup_seq = "".join(u_dup)
+    het_4_14 = shadow_heterogeneity(
+        wt_m1,
+        wt_10 + _spans_from_seq(dup_seq, 4, seed=4500),
+        S,
+        UNIT,
+        known=known,
+        repeat_seqs=rseqs,
+        allow_col_snps=True,
+    )
+    assert het_4_14.col_hits > 2 and het_4_14.flagged
+
+    # (c) Skewed ONT shifted dupC at n=70 (>=25) exercises the strand-aware/strong-ratio branch too.
+    rng_d = random.Random(3005)
+    wt_42 = [
+        _ont_stutter_read(
+            synth.allele(inner[: (d := rng_d.randrange(5, 45))] + inner[d + 1 :]),
+            "+" if i % 5 != 0 else "-",
+            i,
+            rng_d,
+            c7_del_plus=0.65,
+            c7_del_minus=0.15,
+        )
+        for i in range(42)
+    ]
+    dup_28 = [
+        _ont_stutter_read(
+            dup_seq,
+            "+" if i % 5 != 0 else "-",
+            100 + i,
+            rng_d,
+            c7_del_plus=0.65,
+            c7_del_minus=0.15,
+        )
+        for i in range(28)
+    ]
+    het_70 = shadow_heterogeneity(
+        wt_m1, wt_42 + dup_28, S, UNIT, known=known, repeat_seqs=rseqs, allow_col_snps=True
+    )
+    assert het_70.col_hits > 2 and het_70.flagged
+
+
+def test_round4_run_span_len_trims_adjacent_run_stutter_and_keeps_left_edge_inserts() -> None:
+    """Round 4 #3: _run_span_len trims adjacent C4/G3 boundary stutter while keeping ins[st] inserts."""
+    # C4->C5 stutter placed at ins[6] right before adjacent G3 ([6, 9)): trimmed to 3 with left_run_base="C".
+    p_c5 = global_columns("AGCCCCCGGGCT", "AGCCCCGGGCT")
+    assert _run_span_len(p_c5, 6, 9) == 4
+    assert _run_span_len(p_c5, 6, 9, left_run_base="C") == 3
+
+    # G3->G4 stutter placed at ins[6] right after adjacent C4 ([2, 6)): trimmed to 4 with right_run_base="G".
+    p_g4 = Columns(
+        cols=list("AGCCCCGGGCT"),
+        ins={6: "G"},
+        t2q=[0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12],
+        first=0,
+        last=11,
+    )
+    assert _run_span_len(p_g4, 2, 6) == 5
+    assert _run_span_len(p_g4, 2, 6, right_run_base="G") == 4
+
+    # Non-run left-edge insertion (insG_pos54 shape: CGCG|CCC|GC -> CGCGG|CCC|GC): captured as +1 (len 4).
+    p_ins = global_columns("ACGCGGCCCGC", "ACGCGCCCGC")
+    assert _run_span_len(p_ins, 5, 8) == 4
 
 
 @pytest.mark.parametrize(
