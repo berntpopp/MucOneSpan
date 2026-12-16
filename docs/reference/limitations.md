@@ -544,12 +544,13 @@ the automated test suite.
   - A site whose change is the site-table signature of a dictionary template
     is never dropped. The signatures come from running every
     template (insertions, deletions, delete-inserts) in each allowed unit
-    through the site table: dupC lengthens the C7 run (C7 -> C8); insG,
-    insG_pos54, insG_pos58 and delinsAT place a non-C base inside it, which
+    through the site table: dupC lengthens the C7 run (C7 -> C8); insG
+    (covering both X and B contexts, formerly also listed as insG_pos58),
+    insG_pos54 and delinsAT place a non-C base inside it, which
     the table sees only as a shorter run (C7 -> C6, C5, C4); the deletions
     shorten C3/C4 runs; dupA adds an insertion slot. A synthetic dupC minority
     carried only by low-quality reads was otherwise explained away and
-    reported NEGATIVE. Column changes are not signatures. insG_pos54 in unit J
+    reported NEGATIVE. Column changes are not signatures. insG_pos54 in unit bJ
     changed no site of the table in earlier versions (its G lands in the insertion
     slot right before a C run, which was not recorded; see "Insertions next to
     a homopolymer run" below). The signatures do not depend on position or

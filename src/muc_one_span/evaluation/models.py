@@ -20,10 +20,15 @@ class Event:
     vcf_support: bool = field(default=False, compare=False)
     support_status: str = field(default="unknown", compare=False)
     read_support_status: str = field(default="unknown", compare=False)
+    reading_frame_shift: str | None = field(default=None, compare=False)
+    produces_muc1_fs: bool | None = field(default=None, compare=False)
+    mutation_type: str | None = field(default=None, compare=False)
 
     @property
     def supported(self) -> bool:
         """Exact template plus sequence-projection (VCF) or read-level support."""
+        if self.produces_muc1_fs is False or self.reading_frame_shift == "+2_mod3":
+            return False
         if self.legacy_supported and self.support_status == "exact_sequence_concordance":
             return True
         return self.frameshift and self.template_match and self.read_support_status == "supported"
@@ -40,6 +45,7 @@ class TruthHaplotype:
     sequence: str
     structure: tuple[str, ...]
     events: tuple[Event, ...] = ()
+    muc1_fs: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,7 @@ class PredictedAllele:
     genotype_status: str = "unknown"
     sequence_identity_status: str = "unknown"
     fixed_repeat_count: int = DEFAULT_SETTINGS.reference_layout.fixed_repeat_count
+    muc1_fs: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

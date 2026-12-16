@@ -53,12 +53,20 @@ from muc_one_span.hybrid.lengths import LengthModel, fit_length_model
 from muc_one_span.hybrid.phase import PhaseResult, split_by_linked_sites
 from muc_one_span.hybrid.phase_groups import explained_group
 from muc_one_span.hybrid.poa import PoaBackend, get_backend
-from muc_one_span.hybrid.polish import consensus_concordance, draft_consensus, polish
+from muc_one_span.hybrid.polish import (
+    consensus_concordance,
+    draft_consensus,
+    polish,
+    polish_with_concordance,
+)
 from muc_one_span.hybrid.reads_io import extra_versions, read_input
 from muc_one_span.hybrid.single_event import SINGLE_EVENT, split_single_event
+from muc_one_span.hybrid.slippage import recognise_slippage
 from muc_one_span.hybrid.spans import Anchors, SpanRead, categorize_reads
 from muc_one_span.run_status import InsufficientEvidenceError
 from muc_one_span.settings import HybridSettings, RuntimeSettings
+
+_DEFAULT_POLISH = polish
 
 __all__ = [
     "HybridResult",
@@ -195,11 +203,17 @@ def _run_site_tier(split: PhaseResult, single_peak: bool) -> PhaseResult:
     return split
 
 
+def _site_repeat(kind: str, pos: int, unit_bp: int) -> int:
+    """1-based repeat unit owning ``(kind, pos)`` (3'-boundary insertions belong to the preceding unit)."""
+    idx = pos - 1 if kind == "ins" and pos > 0 else pos
+    return idx // unit_bp + 1
+
+
 def located_site(candidate: dict[str, Any], unit_bp: int) -> str:
     """Gate reason naming an unresolved heterozygous site by its 1-based repeat unit."""
     kind, pos = candidate["site"]
     return (
-        f"unresolved heterozygous site at repeat {pos // unit_bp + 1} "
+        f"unresolved heterozygous site at repeat {_site_repeat(kind, pos, unit_bp)} "
         f"({kind} {candidate['major']!r}>{candidate['minor']!r}, AF {candidate['af']})"
     )
 
@@ -208,7 +222,7 @@ def quality_site(site: dict[str, Any], unit_bp: int) -> dict[str, Any]:
     """Report record of a site dropped as explained by a low-accuracy read subset."""
     kind, pos = site["site"]
     return {
-        "repeat": pos // unit_bp + 1,
+        "repeat": _site_repeat(kind, pos, unit_bp),
         "kind": kind,
         **{
             k: site[k]
@@ -260,6 +274,7 @@ def _groups(
             quality_filter=two_peaks,
             single_event_quality=not two_peaks and h.phase_quality_single_event,
             insertions=insertions,
+            single_peak_tiers=not two_peaks,
         )
         sub: list[_Group] | None = None
         if len(model.peaks) < PLOIDY:
@@ -287,6 +302,8 @@ def _groups(
         if sub is None:
             sub = [_Group(g, split.basis, _draft(g, h, rng, backend)) for g in split.groups if g]
         out.leftover.extend(_reassign(split.unassigned, sub, h))
+        for g in sub:
+            g.members.sort(key=lambda m: (m.name, m.seq, m.strand))
         if two_peaks and split.basis == "linked_sites":
             sub = _exclude_explained(sub, out, h, unit_bp)
         out.groups.extend(sub)
@@ -343,9 +360,19 @@ def reconstruct_alleles(
     anchors = Anchors.from_dictionary(rd, h, settings.reference_layout)
     unit_bp = anchors.unit_bp
     cats = categorize_reads(read_input(input_path), anchors, h)
+    cats.spanning.sort(key=lambda sp: (sp.name, sp.seq, sp.strand))
+    cats.left_anchored.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
+    cats.right_anchored.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
+    cats.internal_or_offtarget.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
     model = fit_length_model(cats.spanning, h, anchors)
     if not model.peaks:
         raise InsufficientEvidenceError("hybrid: no allele length peak passed the thresholds")
+    slippage_spans = (
+        [s for s in cats.spanning if id(s) not in {id(d) for d in model.dimer_products}]
+        if model.dimer_products
+        else cats.spanning
+    )
+    recognise_slippage(model, slippage_spans, h, unit_bp, repeat_dict=rd, backend=backend)
     known = known_event_sites(rd, h)
     warn_blind_templates(known, h)
     phased = _groups(model, h, rng, backend, unit_bp, known)
@@ -362,9 +389,22 @@ def reconstruct_alleles(
         # Task 15k: the split may turn INCONCLUSIVE into PATHOGENIC, never NEGATIVE.
         selection = SINGLE_SITE if selection == RESOLVED else selection
         detail += quality_split_detail(phased.quality_split)
-    ranked = sorted(groups, key=lambda g: -len(g.members))
+    ranked = sorted(
+        groups,
+        key=lambda g: (
+            -len(g.members),
+            statistics.median(m.length for m in g.members),
+            g.draft,
+        ),
+    )
     kept, dropped = ranked[:PLOIDY], ranked[PLOIDY:]
-    kept.sort(key=lambda g: statistics.median(m.length for m in g.members))  # allele_1 shorter
+    kept.sort(
+        key=lambda g: (
+            statistics.median(m.length for m in g.members),
+            -len(g.members),
+            g.draft,
+        )
+    )  # allele_1 shorter
     names = [f"allele_{i + 1}" for i in range(len(kept))]
     refs = hybrid_references(
         {n: g.draft for n, g in zip(names, kept, strict=True)}, rd, h.assign_flank_bp
@@ -387,21 +427,36 @@ def reconstruct_alleles(
             trim_to_draft(r, refs[name], h.assign_flank_bp, len(group.draft))
             for r in _cap(extra[name], h.polish_max_reads, rng)
         ]
-        full_reads = [m.seq for m in _cap(group.members, h.polish_max_reads, rng)]
+        polish_members = _cap(group.members, h.polish_max_reads, rng)
+        full_reads = [m.seq for m in polish_members]
+        full_strands = [m.strand for m in polish_members]
         partial_reads = [p for p in partial if len(p) >= h.polish_partial_min_units * unit_bp]
-        cons, info = polish(
-            group.draft,
-            full_reads,
-            partial_reads,
-            rounds=h.polish_rounds,
-            hp_vote=h.hp_vote,
-            insertion_majority_frac=h.polish_insertion_majority_frac,
-            hp_min_run=h.hp_vote_min_run,
-        )
         # Real hybrid read-support evidence: reuses the exact reads that built/polished
         # ``cons`` (no extra rng.sample draws, which would disturb downstream
         # determinism) rather than the ladder's dictionary-fit classify.py confidence.
-        concordance = consensus_concordance(cons, full_reads, partial_reads)
+        if polish is _DEFAULT_POLISH:
+            cons, info, concordance = polish_with_concordance(
+                group.draft,
+                full_reads,
+                partial_reads,
+                rounds=h.polish_rounds,
+                hp_vote=h.hp_vote,
+                insertion_majority_frac=h.polish_insertion_majority_frac,
+                hp_min_run=h.hp_vote_min_run,
+                full_strands=full_strands,
+            )
+        else:
+            cons, info = polish(
+                group.draft,
+                full_reads,
+                partial_reads,
+                rounds=h.polish_rounds,
+                hp_vote=h.hp_vote,
+                insertion_majority_frac=h.polish_insertion_majority_frac,
+                hp_min_run=h.hp_vote_min_run,
+                full_strands=full_strands,
+            )
+            concordance = consensus_concordance(cons, full_reads, partial_reads)
         qc_reads = [m.seq for m in _cap(group.members, h.qc_residual_max_reads, rng)]
         residual = residual_sites(cons, qc_reads, h.qc_residual_af, min_run=h.qc_residual_min_run)
         alleles[name] = allele_info(
@@ -455,6 +510,8 @@ def reconstruct_alleles(
         "short_product_fraction": round(model.short_product_fraction, FRACTION_DECIMALS),
         "dimer_product_reads": len(model.dimer_products),
         "dimer_product_fraction": round(model.dimer_product_fraction, FRACTION_DECIMALS),
+        "slippage_product_reads": len(model.slippage_products),
+        "slippage_product_fraction": round(model.slippage_product_fraction, FRACTION_DECIMALS),
         "unassigned_spanning_reads": n_unassigned,
         "phase_unassigned_spanning_reads": len(phase_leftover),
         "unassigned_spanning_fraction": round(unassigned_fraction, FRACTION_DECIMALS),

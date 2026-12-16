@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -31,6 +31,9 @@ from muc_one_span.hybrid.phase_sites import (
     events,
     features,
     run_excess_sites,
+    run_observations,
+    selected_features,
+    site_counts,
     strand_biased_sites,
     top_site,
 )
@@ -100,7 +103,12 @@ def _pairs(vec: list[list[int | None]], i: int, j: int) -> list[tuple[int, int]]
 
 
 def _components(adj: dict[int, dict[int, int]]) -> list[dict[int, int]]:
-    """Connected components, each as {site index: orientation relative to its first site}."""
+    """Connected components, each as {site index: orientation relative to its first site}.
+
+    Components containing a frustrated sign cycle (an odd number of negative edges, so two
+    paths assign opposite orientations to a site) are omitted to fail closed rather than
+    orienting reads arbitrarily by BFS traversal order.
+    """
     seen: set[int] = set()
     comps = []
     for start in adj:
@@ -108,14 +116,19 @@ def _components(adj: dict[int, dict[int, int]]) -> list[dict[int, int]]:
             continue
         ori, queue = {start: 1}, deque([start])
         seen.add(start)
+        consistent = True
         while queue:
             k = queue.popleft()
             for m, sign in adj[k].items():
+                expected = ori[k] * sign
                 if m not in seen:
                     seen.add(m)
-                    ori[m] = ori[k] * sign
+                    ori[m] = expected
                     queue.append(m)
-        comps.append(ori)
+                elif ori[m] != expected:
+                    consistent = False
+        if consistent:
+            comps.append(ori)
     return comps
 
 
@@ -146,7 +159,9 @@ def _linked(
         n_events = len(events([sites[k] for k in comp], meta))
         if n_events > n_best:
             best, n_best = comp, n_events
-    ref = max(best, key=lambda k: sites[k]["af"] * (1 - sites[k]["af"]))
+    if not best:
+        return {}
+    ref = max(best, key=lambda k: (sites[k]["af"] * (1 - sites[k]["af"]), -k))
     return {k: o * best[ref] for k, o in best.items()}
 
 
@@ -183,6 +198,7 @@ def split_by_linked_sites(
     quality_filter: bool = False,
     single_event_quality: bool = False,
     insertions: KnownEventSites | None = None,
+    single_peak_tiers: bool = True,
 ) -> PhaseResult:
     """Return one group (no split) unless >= min_linked_sites linked events support two.
 
@@ -206,14 +222,30 @@ def split_by_linked_sites(
     is unchanged, so the caller decides whether a single-event split is made on it.
     """
     cap = settings.phase_max_site_reads
-    sample = members if len(members) <= cap else rng.sample(members, cap)
+    if len(members) <= cap:
+        sample = members
+    else:
+        sample = rng.sample(sorted(members, key=lambda m: (m.name, m.seq)), cap)
     clean: Clean = []
     impure: Clean = []
     feats, meta = features(cons, [m.seq for m in sample], settings, clean=clean, impure=impure)
     strands = [m.strand for m in sample]
-    sites = candidates(feats, strands, meta, settings)
+    counts = site_counts(feats)
+    sites = candidates(feats, strands, meta, settings, counts=counts)
     known = insertions or KnownEventSites()
-    table = _SiteTable(cons, members, sample, feats, meta, strands, known, clean, impure)
+    table = _SiteTable(
+        cons,
+        members,
+        sample,
+        feats,
+        meta,
+        strands,
+        known,
+        clean,
+        impure,
+        counts,
+        single_peak_tiers,
+    )
     result = _split(table, sites, settings)
     if single_event_quality and result.basis == UNCONFIRMED_SINGLE_SITE:
         result.quality_single_event = _single_event_alternative(table, sites, settings)
@@ -242,6 +274,8 @@ class _SiteTable:
     insertions: KnownEventSites
     clean: Clean
     impure: Clean
+    counts: dict[Site, Counter[Any]]
+    single_peak_tiers: bool = True
 
     def tier_reads(self, settings: HybridSettings) -> tuple[Clean, list[str], Clean]:
         """(clean run observations, strands, impure run observations) for the tier.
@@ -254,10 +288,9 @@ class _SiteTable:
         cap = settings.phase_run_minor_max_reads
         if len(self.sample) >= min(cap, len(self.members)):
             return self.clean[:cap], self.strands[:cap], self.impure[:cap]
-        reads = random.Random(settings.seed).sample(self.members, min(cap, len(self.members)))
-        clean: Clean = []
-        impure: Clean = []
-        features(self.cons, [m.seq for m in reads], settings, clean=clean, impure=impure)
+        ordered = sorted(self.members, key=lambda m: (m.name, m.seq))
+        reads = random.Random(settings.seed).sample(ordered, min(cap, len(ordered)))
+        clean, impure = run_observations(self.cons, [m.seq for m in reads], settings)
         return clean, [m.strand for m in reads], impure
 
     def quality(
@@ -317,8 +350,16 @@ def _split(t: _SiteTable, sites: list[dict[str, Any]], settings: HybridSettings)
         return PhaseResult(
             [members],
             "none",
-            run_excess=run_excess_sites(feats, meta, settings),
-            strand_biased=strand_biased_sites(feats, t.strands, meta, settings),
+            run_excess=(
+                run_excess_sites(feats, meta, settings, counts=t.counts)
+                if t.single_peak_tiers
+                else []
+            ),
+            strand_biased=(
+                strand_biased_sites(feats, t.strands, meta, settings, counts=t.counts)
+                if t.single_peak_tiers
+                else []
+            ),
             run_minor=_tier(t, settings),
         )
     ori = _linked(feats, sites, meta, settings) if len(sites) > 1 else {0: 1}
@@ -328,8 +369,11 @@ def _split(t: _SiteTable, sites: list[dict[str, Any]], settings: HybridSettings)
     if len(evs) < settings.min_linked_sites:
         return PhaseResult([members], UNCONFIRMED_SINGLE_SITE, sites, candidate=top_site(sites))
     orient = [ori[k] for k in order]
+    wanted = {s["site"] for s in linked}
     all_feats = (
-        feats if t.sample is members else features(t.cons, [m.seq for m in members], settings)[0]
+        feats
+        if t.sample is members
+        else selected_features(t.cons, [m.seq for m in members], wanted, settings)
     )
     groups: list[list[SpanRead]] = [[], []]
     unassigned: list[SpanRead] = []

@@ -85,13 +85,13 @@ class ReadCategories:
 
 
 def _mean_q(qual: str) -> float:
-    return sum(ord(c) - PHRED_OFFSET for c in qual) / len(qual) if qual else 0.0
+    return sum(qual.encode("latin1")) / len(qual) - PHRED_OFFSET if qual else 0.0
 
 
-def _span_in(
+def _span_in_anchors(
     target: str, anchors: Anchors, settings: HybridSettings
-) -> tuple[int, int, int, str] | None:
-    """Return (start, end_excl, edits, basis) of motif1..motif9 in target, or None."""
+) -> tuple[tuple[int, int, int, str] | None, bool, bool]:
+    """Return (span_hit, has_left_motif, has_right_motif_after_left) in target."""
     k = settings.anchor_max_edits
     left = infix_hit(anchors.left, target, k)
     right = None
@@ -99,13 +99,20 @@ def _span_in(
         tail = infix_hit(anchors.right, target[left[1] :], k)
         right = None if tail is None else (tail[0] + left[1], tail[1] + left[1], tail[2])
     if left is not None and right is not None:
-        return left[0], right[1], left[2] + right[2], "motif"
+        return (left[0], right[1], left[2] + right[2], "motif"), True, True
     kf = max(settings.flank_anchor_edit_floor, k // settings.flank_anchor_edit_divisor)
     lf = infix_hit(anchors.left_flank, target, kf)
     rf = infix_hit(anchors.right_flank, target[lf[1] :], kf) if lf else None
     if lf is None or rf is None:
-        return None
-    return lf[1], rf[0] + lf[1], lf[2] + rf[2], "flank"
+        return None, left is not None, False
+    return (lf[1], rf[0] + lf[1], lf[2] + rf[2], "flank"), left is not None, False
+
+
+def _span_in(
+    target: str, anchors: Anchors, settings: HybridSettings
+) -> tuple[int, int, int, str] | None:
+    """Return (start, end_excl, edits, basis) of motif1..motif9 in target, or None."""
+    return _span_in_anchors(target, anchors, settings)[0]
 
 
 def categorize_reads(
@@ -120,8 +127,12 @@ def categorize_reads(
         seq = rec.seq.upper()
         rev = rc(seq)  # computed once per read and reused by both classification steps
         best: tuple[tuple[int, int, int, str], str, str, str] | None = None
+        has_left = False
+        has_right = False
         for strand, target, qual in (("+", seq, rec.qual), ("-", rev, rec.qual[::-1])):
-            hit = _span_in(target, anchors, settings)
+            hit, seen_left, seen_right = _span_in_anchors(target, anchors, settings)
+            has_left = has_left or seen_left
+            has_right = has_right or seen_right
             if hit and (best is None or hit[2] < best[0][2]):
                 best = (hit, strand, target, qual)
         if best is not None:
@@ -133,8 +144,8 @@ def categorize_reads(
                     )
                 )
                 continue
-        has_left = any(infix_hit(anchors.left, t, k) for t in (seq, rev))
-        has_right = any(infix_hit(anchors.right, t, k) for t in (seq, rev))
+        if not has_right:
+            has_right = any(infix_hit(anchors.right, t, k) for t in (seq, rev))
         if has_left and not has_right:
             cats.left_anchored.append(rec)
         elif has_right and not has_left:

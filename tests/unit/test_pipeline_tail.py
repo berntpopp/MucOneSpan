@@ -66,3 +66,56 @@ def test_ladder_allele_without_the_hybrid_field_gets_no_extra_line(tmp_path: Pat
     out = capsys.readouterr().out
     assert "confidence: 1.00" in out
     assert "consensus concordance" not in out
+
+
+def test_finish_run_persists_muc1_fs_and_forwards_repeat_dict(tmp_path: Path) -> None:
+    import json
+
+    from muc_one_span.config import apply_mutation
+
+    dupc = apply_mutation(RD.repeats["X"], RD.mutations["dupC"]["changes"])
+    a1_seq = "".join(
+        [RD.repeats[s] for s in ["1", "2", "3", "4", "5", *(["X"] * 10), "6", "7", "8", "9"]]
+    )
+    a2_units = [RD.repeats[s] for s in ["1", "2", "3", "4", "5", *(["X"] * 20), "6", "7", "8", "9"]]
+    a2_units[10] = dupc
+    a2_seq = "".join(a2_units)
+    fa1 = tmp_path / "consensus_allele_1.fa"
+    fa2 = tmp_path / "consensus_allele_2.fa"
+    fa1.write_text(f">allele_1\n{a1_seq}\n")
+    fa2.write_text(f">allele_2\n{a2_seq}\n")
+
+    captured: dict[str, object] = {}
+
+    def _fake_report(summary, output_path, **kwargs):
+        captured["repeat_dict"] = kwargs.get("repeat_dict")
+        captured["summary"] = summary
+        output_path.write_text("<html></html>")
+        return output_path
+
+    with patch("muc_one_span.report.generate_report", side_effect=_fake_report):
+        summary = finish_run(
+            out=tmp_path,
+            input_path="sample.fastq",
+            rd=RD,
+            settings=replace(DEFAULT_SETTINGS, run=replace(DEFAULT_SETTINGS.run, engine="hybrid")),
+            alleles_result={"allele_1": {"length": 19}, "allele_2": {"length": 29}},
+            consensus_paths={"allele_1": fa1, "allele_2": fa2},
+            vcf_paths={},
+            tool_versions={},
+            configuration_record={},
+            report=True,
+            bam_path=None,
+            fasta_path=None,
+        )
+
+    assert captured["repeat_dict"] is RD
+    assert summary["classifications"]["allele_1"]["muc1_fs"]["produces_muc1_fs"] is False
+    assert summary["classifications"]["allele_2"]["muc1_fs"]["produces_muc1_fs"] is True
+    assert summary["muc1_fs_summary"]["produces_muc1_fs"] is True
+    assert summary["muc1_fs_summary"]["wt_allele_repeats"] == 19
+    assert summary["muc1_fs_summary"]["mutant_allele_repeats"] == 29
+    assert summary["muc1_fs_summary"]["exploratory_research_use_only"] is True
+    disk = json.loads((tmp_path / "summary.json").read_text())
+    assert disk["classifications"]["allele_2"]["muc1_fs"]["ptc_offset_post_vntr_bp"] == 92
+    assert disk["muc1_fs_summary"]["wt_allele_repeats"] == 19

@@ -1,7 +1,7 @@
-"""A within-run event minority (insG, insG_pos58, delinsAT) blocks NEGATIVE like dupC.
+"""A within-run event minority (insG, delinsAT) blocks NEGATIVE like dupC.
 
-insG, insG_pos58 and delinsAT put another base inside an X unit's C7 run
-(``CCCCCCGC``, ``CCCCCGCC``, ``CCATCCCC``). A carrier read never observes that run
+insG and delinsAT put another base inside an X unit's C7 run
+(``CCCCCCGC``, ``CCATCCCC``). A carrier read never observes that run
 cleanly (``polish.run_observation``), so the run-minority tier, which reads clean
 observations only, could not see such a minority: a HiFi-like two-peak insG minority at
 30% of one allele with 2000 reads, or 40% with 600, was NEGATIVE. The site table sees
@@ -35,7 +35,7 @@ from tests.unit.hybrid import test_single_event as base
 
 S = DEFAULT_SETTINGS.hybrid
 KNOWN = known_event_sites(synth.RD, S)
-IN_RUN_EVENTS = ("insG", "insG_pos58", "delinsAT")
+IN_RUN_EVENTS = ("insG", "delinsAT")
 SEED = 0
 # In-run noise in this share of reads (one random C run each) is ordinary sequencing
 # noise: it is spread over every run, so the peer runs show it too.

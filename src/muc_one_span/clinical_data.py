@@ -209,7 +209,7 @@ def prepare_run(run: dict[str, Any], data_root: Path) -> dict[str, Any]:
     try:
         with temporary.open("wb") as target:
             for source in inputs:
-                opener = gzip.open if source.suffix == ".gz" else Path.open
+                opener = gzip.open if source.suffix.lower() == ".gz" else Path.open
                 with opener(source, "rb") as stream:
                     shutil.copyfileobj(stream, target)
         stats = _inspect_fastq(temporary)

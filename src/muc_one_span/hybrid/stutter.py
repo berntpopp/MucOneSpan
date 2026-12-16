@@ -43,7 +43,7 @@ validated ``HybridSettings`` field.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
 
 from muc_one_span.hybrid.align import Columns
@@ -54,6 +54,7 @@ Profile = dict[str, list[float]]
 STRANDS = ("+", "-")
 # A homopolymer run has at least two bases (definition, not a tunable).
 MIN_RUN = 2
+_EMPTY_COUNTER: Counter[int] = Counter()
 
 
 def smooth(counter: Counter[int], s: HybridSettings) -> list[float]:
@@ -91,13 +92,17 @@ def class_counts(
         for st, e, b in _runs(cons, length)
         if b == base and e - st == length and not st <= exclude < e
     ]
-    per: dict[str, Counter[int]] = {strand: Counter() for strand in STRANDS}
+    per: defaultdict[str, Counter[int]] = defaultdict(Counter)
+    for strand in STRANDS:
+        _ = per[strand]
+    cap = s.hp_max_run_len
     for seq, strand, proj in reads:
+        c = per[strand]
         for st, e in runs:
             observed = run_observation(seq, proj, cons, st, e)
             if observed is not None:
-                per.setdefault(strand, Counter())[min(observed, s.hp_max_run_len)] += 1
-    return len(runs), per
+                c[observed if observed < cap else cap] += 1
+    return len(runs), dict(per)
 
 
 def length_profile(
@@ -170,15 +175,66 @@ def event_profile(
     extrapolation too. For MUC1 dupC the no-event length (C7) is always measured
     (several C7 runs per allele); a custom dictionary may not have that property.
     """
+    memo: dict[int, list[float] | None] = {}
+
+    def cached(m: int) -> list[float] | None:
+        if m not in memo:
+            memo[m] = measured(m)
+        return memo[m]
+
     fallback = shift(none_profile, event_len - none_len)
-    candidate = nearest_profile(measured, event_len, s)
+    candidate = nearest_profile(cached, event_len, s)
     if candidate is None:
         return fallback
-    if measured(event_len) is not None or (
+    if cached(event_len) is not None or (
         candidate[min(none_len, len(candidate) - 1)] <= s.hp_stutter_max_event_confusion
     ):
         return candidate
     return fallback
+
+
+def allele_profiles_from_counts(
+    counts: Callable[[int], tuple[int, dict[str, Counter[int]]]],
+    run: tuple[int, int, str, int],
+    strands: set[str],
+    s: HybridSettings,
+) -> tuple[Profile, Profile]:
+    """Build (event, no-event) profiles from a ``length -> (n_runs, per_strand_counts)`` lookup."""
+    start, end, _base, d = run
+    _ = start
+    event_len = end - start
+    none_len = event_len - d
+
+    def measured_on(strand: str) -> Measured:
+        memo: dict[int, list[float] | None] = {}
+
+        def measured(length: int) -> list[float] | None:
+            if length in memo:
+                return memo[length]
+            n_runs, per = counts(length)
+            c = per.get(strand, _EMPTY_COUNTER)
+            if (
+                n_runs < s.hp_stutter_min_class_runs
+                or sum(c.values()) < s.hp_stutter_min_class_reads
+            ):
+                memo[length] = None
+            else:
+                memo[length] = smooth(c, s)
+            return memo[length]
+
+        return measured
+
+    _n, per_none = counts(none_len)
+    names = sorted({*STRANDS, *per_none, *strands})
+    none = {st: smooth(per_none.get(st, _EMPTY_COUNTER), s) for st in names}
+    event = {st: shift(p, d) for st, p in none.items()}
+    if s.hp_stutter_model == "shift":
+        return event, none
+    for st in sorted(strands):
+        measured = measured_on(st)
+        none[st] = nearest_profile(measured, none_len, s) or none[st]
+        event[st] = event_profile(measured, none[st], event_len, none_len, s)
+    return event, none
 
 
 def allele_profiles(
@@ -196,9 +252,7 @@ def allele_profiles(
     ``strands``; only strands in ``strands`` (those with event observations) search
     for measured lengths.
     """
-    start, end, base, d = run
-    event_len = end - start
-    none_len = event_len - d
+    start, _end, base, _d = run
     cache: dict[int, tuple[int, dict[str, Counter[int]]]] = {}
 
     def counts(length: int) -> tuple[int, dict[str, Counter[int]]]:
@@ -206,27 +260,4 @@ def allele_profiles(
             cache[length] = class_counts(cons, reads, base, length, start, s)
         return cache[length]
 
-    def measured_on(strand: str) -> Measured:
-        def measured(length: int) -> list[float] | None:
-            n_runs, per = counts(length)
-            c = per.get(strand, Counter())
-            if (
-                n_runs < s.hp_stutter_min_class_runs
-                or sum(c.values()) < s.hp_stutter_min_class_reads
-            ):
-                return None
-            return smooth(c, s)
-
-        return measured
-
-    _n, per_none = counts(none_len)
-    names = sorted({*STRANDS, *per_none, *strands})
-    none = {st: smooth(per_none.get(st, Counter()), s) for st in names}
-    event = {st: shift(p, d) for st, p in none.items()}
-    if s.hp_stutter_model == "shift":
-        return event, none
-    for st in sorted(strands):
-        measured = measured_on(st)
-        none[st] = nearest_profile(measured, none_len, s) or none[st]
-        event[st] = event_profile(measured, none[st], event_len, none_len, s)
-    return event, none
+    return allele_profiles_from_counts(counts, run, strands, s)

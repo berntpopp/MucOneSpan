@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from muc_one_span.config import RepeatDictionary, apply_mutation
+from muc_one_span.muc1_fs import (
+    EXON2_3P_LEN_BP,
+    analyze_exon2_frameshift,
+    reading_frame_shift_label,
+)
 
 from .models import Event, TruthHaplotype, TruthSample
 
@@ -126,13 +131,15 @@ def _load(root: Path, rd: RepeatDictionary) -> TruthSample:
     used_units: set[str] = set()
     targets = []
     for i, name in enumerate(expected_ids):
-        labels, sequences, events = [], [], []
+        labels, sequences, events, parent_symbols = [], [], [], []
         details = []
+        mut_indices: list[int] = []
         for position, label in enumerate(structures[name], 1):
             mutant = label.endswith("m")
             parent = label[:-1] if mutant else label
             if parent not in rd.repeats:
                 raise ValueError(f"{name}: unknown repeat {parent!r}")
+            parent_symbols.append(parent)
             sequence = rd.repeats[parent]
             if mutant:
                 definition = rd.mutations[str(mutation_name)]
@@ -143,7 +150,19 @@ def _load(root: Path, rd: RepeatDictionary) -> TruthSample:
                 if sequence != apply_mutation(rd.repeats[parent], definition["changes"]):
                     raise ValueError(f"{key}: mutated unit inconsistent with dictionary edits")
                 used_units.add(key)
-                events.append(Event(position, parent, mutation_name))
+                net_indel = len(sequence) - len(rd.repeats[parent])
+                events.append(
+                    Event(
+                        position,
+                        parent,
+                        mutation_name,
+                        frameshift=net_indel % 3 != 0,
+                        template_match=True,
+                        reading_frame_shift=reading_frame_shift_label(net_indel),
+                        mutation_type=str(definition.get("type", "real")),
+                    )
+                )
+                mut_indices.append(position)
                 details.append({"position": position, "repeat": parent})
                 targets.append(f"{i + 1},{position}")
                 label = f"{parent}:{mutation_name}"
@@ -159,9 +178,38 @@ def _load(root: Path, rd: RepeatDictionary) -> TruthSample:
             raise ValueError(f"{name}: mutation marker/statistics discrepancy")
         if row.get("snp_count", 0) or row.get("applied_snps", []):
             raise ValueError(f"{name}: SNP truth adapter not implemented")
-        if row.get("repeat_lengths") != list(map(len, sequences)):
+        unit_lengths = list(map(len, sequences))
+        if row.get("repeat_lengths") != unit_lengths:
             warnings.append(f"stale_repeat_lengths:{name}")
-        haplotypes.append(TruthHaplotype(name, sequence, tuple(labels), tuple(events)))
+        hap_muc1_fs: dict[str, Any] | None = None
+        if len(rd.flanking_right) >= EXON2_3P_LEN_BP:
+            fs_res = analyze_exon2_frameshift(
+                sequence,
+                rd.flanking_right,
+                repeat_symbols=parent_symbols,
+                repeat_lengths=unit_lengths,
+                repeats_dict=rd.repeats,
+                mutated_repeat_index=mut_indices[0] if len(mut_indices) == 1 else None,
+            )
+            hap_muc1_fs = fs_res.to_dict()
+            events = [
+                Event(
+                    e.repeat_index,
+                    e.parent,
+                    e.name,
+                    frameshift=e.frameshift,
+                    template_match=e.template_match,
+                    reading_frame_shift=e.reading_frame_shift,
+                    produces_muc1_fs=bool(
+                        e.frameshift
+                        and e.reading_frame_shift == "+1_mod3"
+                        and fs_res.produces_muc1_fs
+                    ),
+                    mutation_type=e.mutation_type,
+                )
+                for e in events
+            ]
+        haplotypes.append(TruthHaplotype(name, sequence, tuple(labels), tuple(events), hap_muc1_fs))
     if used_units != set(units):
         raise ValueError("unmatched mutated-unit FASTA records")
     if sorted(mutation_info.get("mutation_targets", [])) != sorted(targets):

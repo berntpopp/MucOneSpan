@@ -184,7 +184,8 @@ def _write(path: Path, data: Any) -> None:
 def count_usable_records(path: Path) -> int:
     """Count primary BAM records or valid FASTQ records, preserving name collisions."""
     count = 0
-    if path.suffix == ".bam":
+    suffix = path.suffix.lower()
+    if suffix == ".bam":
         run_tool(["samtools", "quickcheck", str(path)])
         for line in run_tool_iter(["samtools", "view", "-F", "2304", str(path)]):
             fields = line.rstrip("\n").split("\t")
@@ -194,7 +195,7 @@ def count_usable_records(path: Path) -> int:
             if sequence != "*" and quality != "*" and len(sequence) == len(quality):
                 count += 1
     else:
-        opener = gzip.open if path.suffix == ".gz" else open
+        opener = gzip.open if suffix == ".gz" else open
         with opener(path, "rt") as handle:
             while header := handle.readline():
                 sequence, plus, quality = (handle.readline().rstrip("\r\n") for _ in range(3))

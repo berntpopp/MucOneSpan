@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Any
 
-from muc_one_span.hybrid.align import global_columns
-from muc_one_span.hybrid.polish import _runs, read_run_length, run_bounded, run_observation
+from muc_one_span.hybrid.align import Columns, global_columns
+from muc_one_span.hybrid.polish import _runs, read_run_length, run_bounded
 from muc_one_span.hybrid.run_strand import run_mixture
 from muc_one_span.settings import HybridSettings
 
@@ -33,6 +33,7 @@ GAP = "-"  # deletion symbol in projected columns (``align.Columns``)
 GRID_COLUMN = 2
 Site = tuple[str, int]
 Meta = dict[Site, tuple[str, int]]
+_EMPTY_COUNTER: Counter[Any] = Counter()
 
 
 def features(
@@ -42,6 +43,7 @@ def features(
     *,
     clean: list[dict[Site, int]] | None = None,
     impure: list[dict[Site, int]] | None = None,
+    projections: list[Columns] | None = None,
 ) -> tuple[list[dict[Site, Any]], Meta]:
     """Per-read alleles at every column, insertion slot and homopolymer-run site.
 
@@ -56,42 +58,144 @@ def features(
     cleanly has no entry for it (Task 15l, ``run_minor``). When ``impure`` is given, each
     read also appends the site-table length of every run it keeps both bounding bases of but
     does not observe cleanly (another base inside the run: ``polish.run_bounded``); the
-    run-minority tier compares it with the known-event run signatures (insG, insG_pos58 and
-    delinsAT split an X unit's C7 run).
+    run-minority tier compares it with the known-event run signatures (insG and
+    delinsAT split an X unit's C7 run). When ``projections`` is given, each read's
+    ``align.Columns`` projection is appended so callers can reuse the single alignment pass.
     """
     runs = _runs(cons, settings.phase_run_min_len)
     in_run = {i for s, e, _ in runs for i in range(s, e)}
     before = {s: b for s, _e, b in runs}  # slot before a run's first base -> its base
     after = {e: b for _s, e, b in runs}  # slot after a run's last base -> its base
+    n = len(cons)
+    col_specs = [(pos, ("col", pos)) for pos in range(n) if pos not in in_run]
+    boundary_ins = [
+        (pos, ("ins", pos), after.get(pos), before.get(pos))
+        for pos in range(n)
+        if pos in before or pos in after
+    ]
+    plain_ins = [
+        (pos, ("ins", pos))
+        for pos in range(n)
+        if pos not in in_run and pos not in before and pos not in after
+    ]
+    run_specs = [(("run", s), s, e, b) for s, e, b in runs]
+    want_obs = clean is not None or impure is not None
     feats = []
     for read in reads:
         proj = global_columns(read, cons)
+        if projections is not None:
+            projections.append(proj)
+        pcols = proj.cols
+        pins = proj.ins
+        pt2q = proj.t2q
         f: dict[Site, Any] = {}
-        for pos, base in enumerate(proj.cols):
-            if pos not in in_run:
-                f[("col", pos)] = base
-            if pos in before or pos in after:
-                f[("ins", pos)] = _boundary_insert(
-                    proj.ins.get(pos, ""), after.get(pos), before.get(pos)
-                )
-            elif pos not in in_run:
-                f[("ins", pos)] = proj.ins.get(pos, "")
-        for s, e, b in runs:
-            f[("run", s)] = read_run_length(read, proj.t2q, s, e, b)
-        if clean is not None or impure is not None:
-            observed = {("run", s): run_observation(read, proj, cons, s, e) for s, e, _ in runs}
-            if clean is not None:
-                clean.append({site: k for site, k in observed.items() if k is not None})
-            if impure is not None:
-                impure.append(
-                    {
-                        ("run", s): f[("run", s)]
-                        for s, e, _ in runs
-                        if observed[("run", s)] is None and run_bounded(proj, cons, s, e)
-                    }
-                )
+        for pos, key in col_specs:
+            f[key] = pcols[pos]
+        for pos, key, left_b, right_b in boundary_ins:
+            ins_seq = pins.get(pos, "")
+            f[key] = _boundary_insert(ins_seq, left_b, right_b) if ins_seq else ""
+        for pos, key in plain_ins:
+            f[key] = pins.get(pos, "")
+        c_row: dict[Site, int] = {}
+        i_row: dict[Site, int] = {}
+        for key, s, e, b in run_specs:
+            run_len = read_run_length(read, pt2q, s, e, b)
+            f[key] = run_len
+            if want_obs and run_bounded(proj, cons, s, e):
+                left = pt2q[s - 1] + 1 if s > 0 else pt2q[s]
+                segment = read[left : pt2q[e]]
+                if segment.strip(b) == "":
+                    if clean is not None:
+                        c_row[key] = len(segment)
+                elif impure is not None:
+                    i_row[key] = run_len
+        if clean is not None:
+            clean.append(c_row)
+        if impure is not None:
+            impure.append(i_row)
         feats.append(f)
-    return feats, {("run", s): (b, e - s) for s, e, b in runs}
+    return feats, {key: (b, e - s) for key, s, e, b in run_specs}
+
+
+def run_observations(
+    cons: str,
+    reads: list[str],
+    settings: HybridSettings,
+) -> tuple[list[dict[Site, int]], list[dict[Site, int]]]:
+    """Per-read clean and bounded-impure homopolymer-run observations without col/ins dicts."""
+    runs = _runs(cons, settings.phase_run_min_len)
+    run_specs = [(("run", s), s, e, b) for s, e, b in runs]
+    clean: list[dict[Site, int]] = []
+    impure: list[dict[Site, int]] = []
+    for read in reads:
+        proj = global_columns(read, cons)
+        pt2q = proj.t2q
+        c_row: dict[Site, int] = {}
+        i_row: dict[Site, int] = {}
+        for key, s, e, b in run_specs:
+            if not run_bounded(proj, cons, s, e):
+                continue
+            left = pt2q[s - 1] + 1 if s > 0 else pt2q[s]
+            segment = read[left : pt2q[e]]
+            if segment.strip(b) == "":
+                c_row[key] = len(segment)
+            else:
+                i_row[key] = read_run_length(read, pt2q, s, e, b)
+        clean.append(c_row)
+        impure.append(i_row)
+    return clean, impure
+
+
+def selected_features(
+    cons: str,
+    reads: list[str],
+    wanted: set[Site],
+    settings: HybridSettings,
+) -> list[dict[Site, Any]]:
+    """Per-read alleles restricted to the requested ``wanted`` sites (identical to ``features``)."""
+    runs = _runs(cons, settings.phase_run_min_len)
+    in_run = {i for s, e, _ in runs for i in range(s, e)}
+    before = {s: b for s, _e, b in runs}
+    after = {e: b for _s, e, b in runs}
+    n = len(cons)
+    col_specs = [
+        (pos, ("col", pos))
+        for kind, pos in wanted
+        if kind == "col" and 0 <= pos < n and pos not in in_run
+    ]
+    boundary_ins = [
+        (pos, ("ins", pos), after.get(pos), before.get(pos))
+        for kind, pos in wanted
+        if kind == "ins" and 0 <= pos < n and (pos in before or pos in after)
+    ]
+    plain_ins = [
+        (pos, ("ins", pos))
+        for kind, pos in wanted
+        if kind == "ins"
+        and 0 <= pos < n
+        and pos not in in_run
+        and pos not in before
+        and pos not in after
+    ]
+    run_specs = [(("run", s), s, e, b) for s, e, b in runs if ("run", s) in wanted]
+    feats = []
+    for read in reads:
+        proj = global_columns(read, cons)
+        pcols = proj.cols
+        pins = proj.ins
+        pt2q = proj.t2q
+        f: dict[Site, Any] = {}
+        for pos, key in col_specs:
+            f[key] = pcols[pos]
+        for pos, key, left_b, right_b in boundary_ins:
+            ins_seq = pins.get(pos, "")
+            f[key] = _boundary_insert(ins_seq, left_b, right_b) if ins_seq else ""
+        for pos, key in plain_ins:
+            f[key] = pins.get(pos, "")
+        for key, s, e, b in run_specs:
+            f[key] = read_run_length(read, pt2q, s, e, b)
+        feats.append(f)
+    return feats
 
 
 def _boundary_insert(inserted: str, left: str | None, right: str | None) -> str:
@@ -113,11 +217,11 @@ def _boundary_insert(inserted: str, left: str | None, right: str | None) -> str:
 
 def site_counts(feats: list[dict[Site, Any]]) -> dict[Site, Counter[Any]]:
     """Per site, how many reads show each allele."""
-    counts: dict[Site, Counter[Any]] = {}
+    counts: defaultdict[Site, Counter[Any]] = defaultdict(Counter)
     for f in feats:
         for site, allele in f.items():
-            counts.setdefault(site, Counter())[allele] += 1
-    return counts
+            counts[site][allele] += 1
+    return dict(counts)
 
 
 def modal_meta(counts: dict[Site, Counter[Any]], meta: Meta) -> Meta:
@@ -148,7 +252,7 @@ def _run_background(
     """
     shifts: dict[Site, dict[int, float]] = {}
     for site, (_base, length) in meta.items():
-        c = counts.get(site, Counter())
+        c = counts.get(site, _EMPTY_COUNTER)
         tot = sum(c.values()) or 1
         shifts[site] = {
             d: c.get(length + d, 0) / tot
@@ -276,14 +380,19 @@ def _run_consistent(
 
 
 def candidates(
-    feats: list[dict[Site, Any]], strands: list[str], meta: Meta, settings: HybridSettings
+    feats: list[dict[Site, Any]],
+    strands: list[str],
+    meta: Meta,
+    settings: HybridSettings,
+    *,
+    counts: dict[Site, Counter[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Strand-consistent sites whose minor allele clears the run/column noise rules."""
-    counts = site_counts(feats)
-    modal = modal_meta(counts, meta)
-    bg = _run_background(counts, modal, settings.phase_run_bg_window)
+    site_cnt = counts if counts is not None else site_counts(feats)
+    modal = modal_meta(site_cnt, meta)
+    bg = _run_background(site_cnt, modal, settings.phase_run_bg_window)
     out = []
-    for site, c in counts.items():
+    for site, c in site_cnt.items():
         major, _ = c.most_common(1)[0]
         if site[0] == "run":
             pick = _run_minor(c, major, bg[site], settings, settings.phase_run_bg_multiplier)
@@ -309,7 +418,11 @@ def candidates(
 
 
 def run_excess_sites(
-    feats: list[dict[Site, Any]], meta: Meta, settings: HybridSettings
+    feats: list[dict[Site, Any]],
+    meta: Meta,
+    settings: HybridSettings,
+    *,
+    counts: dict[Site, Counter[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run sites whose minor length clears the lower safety floor (Task 15g).
 
@@ -321,12 +434,12 @@ def run_excess_sites(
     below the split floor (heavy stutter at a true longer run) would otherwise merge
     both alleles into one consensus. Largest excess over the floor first.
     """
-    counts = site_counts(feats)
-    modal = modal_meta(counts, meta)
-    bg = _run_background(counts, modal, settings.phase_run_bg_window)
+    site_cnt = counts if counts is not None else site_counts(feats)
+    modal = modal_meta(site_cnt, meta)
+    bg = _run_background(site_cnt, modal, settings.phase_run_bg_window)
     mult = settings.phase_run_safety_multiplier
     out = []
-    for site, c in counts.items():
+    for site, c in site_cnt.items():
         if site[0] != "run":
             continue
         major, _ = c.most_common(1)[0]
@@ -347,12 +460,17 @@ def run_excess_sites(
                 },
             )
         )
-    out.sort(key=lambda item: -item[0])
+    out.sort(key=lambda item: (-item[0], item[1]["site"]))
     return [site for _excess, site in out]
 
 
 def strand_biased_sites(
-    feats: list[dict[Site, Any]], strands: list[str], meta: Meta, settings: HybridSettings
+    feats: list[dict[Site, Any]],
+    strands: list[str],
+    meta: Meta,
+    settings: HybridSettings,
+    *,
+    counts: dict[Site, Counter[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Column and insertion sites refused as candidates only for strand bias (Task 15i).
 
@@ -366,9 +484,9 @@ def strand_biased_sites(
     are not tested here: the run-site safety tier (``run_excess_sites``) covers them.
     Largest allele fraction first.
     """
-    counts = site_counts(feats)
+    site_cnt = counts if counts is not None else site_counts(feats)
     out = []
-    for site, c in counts.items():
+    for site, c in site_cnt.items():
         if site[0] == "run":
             continue
         major, _ = c.most_common(1)[0]
@@ -385,13 +503,13 @@ def strand_biased_sites(
                 "n": tot,
             }
         )
-    out.sort(key=lambda site: -site["af"])
+    out.sort(key=lambda site: (-site["af"], site["site"]))
     return out
 
 
 def top_site(sites: list[dict[str, Any]]) -> dict[str, Any]:
     """The most balanced site (largest af * (1 - af)); the reference for orientation."""
-    return max(sites, key=lambda s: s["af"] * (1 - s["af"]))
+    return max(sites, key=lambda s: (s["af"] * (1 - s["af"]), s["site"]))
 
 
 def _grid_span(site: Site, meta: Meta) -> tuple[int, int]:

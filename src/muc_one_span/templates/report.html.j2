@@ -177,16 +177,16 @@
   <div class="repeat-map" aria-label="{{ allele_key }} repeat map">
     {% for unit_type in structure.split(" ") %}
       {# Categorise the repeat type #}
-      {% if unit_type in ["1","2","3","4","5"] %}
+      {% if ":" in unit_type or unit_type.endswith("m") %}
+        {% set cat = "mutation" %}
+      {% elif unit_type in ["1","2","3","4","4p","5","5C"] %}
         {% set cat = "pre" %}
       {% elif unit_type in ["6","6p","7","8","9"] %}
         {% set cat = "after" %}
-      {% elif ":" in unit_type or unit_type.endswith("m") %}
-        {% set cat = "mutation" %}
-      {% elif unit_type.startswith("?") %}
-        {% set cat = "variant" %}
-      {% else %}
+      {% elif unit_type == "X" %}
         {% set cat = "canonical" %}
+      {% else %}
+        {% set cat = "variant" %}
       {% endif %}
       <span class="repeat-unit ru-{{ cat }}"
             data-tip="#{{ loop.index }} {{ unit_type }} ({{ cat }})"
@@ -223,8 +223,8 @@
         <th class="tip" data-tip="5'-roll to 3'-most normalization ambiguity interval (1-based)">Ambiguity</th>
         <th class="tip" data-tip="Clinical confidence tier (Tier A = established pathogenic)">Tier</th>
         <th class="tip" data-tip="Frameshift: indel length not divisible by 3, disrupts reading frame">Frameshift</th>
-        <th class="tip" data-tip="Exact sequence concordance with the VCF used to construct the consensus, or unavailable when projection cannot be verified">VCF support</th>
-        <th class="tip" data-tip="Clair3 quality score: higher = more confident variant call">QUAL</th>
+        <th class="tip" data-tip="Read-level support status (hybrid) or exact sequence concordance with the VCF used to construct the consensus (ladder)">Evidence support</th>
+        <th class="tip" data-tip="Read-level evidence (LLR and alt/n for hybrid) or Clair3 QUAL score (ladder)">Support / QUAL</th>
         <th class="tip" data-tip="Mutations near allele boundaries may be alignment artifacts (0.5x penalty)">Boundary</th>
       </tr>
     </thead>
@@ -251,7 +251,11 @@
           {% endif %}
         </td>
         <td>
-          {% if m.get("confidence_tier") == "Tier_A" or m.get("is_known_variant") %}
+          {% if m.get("mutation_type") == "benign_inframe" %}
+            <span class="badge badge-success">Benign in-frame</span>
+          {% elif m.get("reading_frame_shift") == "+2_mod3" or m.get("premature_stop_before_canonical_ptc") %}
+            <span class="badge badge-warning">Review</span>
+          {% elif (m.get("confidence_tier") == "Tier_A" or m.get("is_known_variant")) and m.get("produces_muc1_fs") is not false %}
             <span class="badge badge-danger tip" data-tip="{{ m.get('literature_citation', 'Pathogenic') }}">Tier A</span>
           {% elif m.get("confidence_tier") == "Tier_B" or m.get("frameshift") %}
             <span class="badge badge-warning">Tier B</span>
@@ -260,14 +264,43 @@
           {% endif %}
         </td>
         <td>
-          {% if m.get("frameshift") %}
-            <span class="badge badge-danger">Frameshift</span>
+          {% if m.get("mutation_type") == "benign_inframe" %}
+            <span class="badge badge-success">Benign in-frame (0 mod 3)</span>
+          {% elif m.get("frameshift") %}
+            {% if m.get("produces_muc1_fs") is true %}
+              <span class="badge badge-danger">MUC1-fs (+1 mod 3)</span>
+              {% if m.get("ptc_offset_post_vntr_bp") is not none %}
+                <br><small style="color:var(--fg-muted);">Exon-2 PTC (+{{ m.get("ptc_offset_post_vntr_bp") }} bp)</small>
+              {% endif %}
+            {% elif m.get("reading_frame_shift") == "+2_mod3" %}
+              <span class="badge badge-warning">Non-MUC1-fs (-1/+2)</span>
+            {% elif m.get("premature_stop_before_canonical_ptc") %}
+              <span class="badge badge-warning">Truncated (+1 PTC)</span>
+            {% elif m.get("produces_muc1_fs") is false %}
+              <span class="badge badge-warning">Non-MUC1-fs</span>
+            {% else %}
+              <span class="badge badge-danger">Frameshift</span>
+            {% endif %}
           {% else %}
             <span class="badge badge-success">In-frame</span>
           {% endif %}
         </td>
+        {% set rs = m.get("read_support") %}
         <td>
-          {% if m.get("vcf_support") %}
+          {% if rs is mapping %}
+            {% set rs_status = rs.get("status") %}
+            {% if rs_status == "supported" %}
+              <span class="badge badge-success">Supported</span>
+            {% elif rs_status == "discordant" %}
+              <span class="badge badge-warning">Discordant</span>
+            {% elif rs_status == "insufficient_depth" %}
+              <span class="badge badge-info">Insufficient depth</span>
+            {% elif rs_status == "not_localized" %}
+              <span class="badge badge-info">Not localized</span>
+            {% else %}
+              <span class="badge badge-warning">Not supported</span>
+            {% endif %}
+          {% elif m.get("vcf_support") %}
             <span class="badge badge-success">Supported</span>
           {% elif m.get("vcf_support_status") == "projection_unavailable" %}
             <span class="badge badge-info">Support unavailable</span>
@@ -279,7 +312,21 @@
             <span class="badge badge-warning">Unsupported</span>
           {% endif %}
         </td>
-        <td>{{ m.get("vcf_qual", "N/A") }}</td>
+        <td>
+          {% if rs is mapping %}
+            {% if rs.get("llr") is not none and rs.get("alt") is not none and rs.get("n") is not none %}
+              LLR {{ rs.get("llr") }} ({{ rs.get("alt") }}/{{ rs.get("n") }})
+            {% elif rs.get("alt") is not none and rs.get("n") is not none %}
+              {{ rs.get("alt") }}/{{ rs.get("n") }}{% if rs.get("alt_frac") is not none %} ({{ "%.1f%%"|format(rs.get("alt_frac") * 100) }}){% endif %}
+            {% elif rs.get("n") is not none %}
+              n={{ rs.get("n") }}
+            {% else %}
+              N/A
+            {% endif %}
+          {% else %}
+            {{ m.get("vcf_qual", "N/A") }}
+          {% endif %}
+        </td>
         <td>
           {% if m.get("boundary") %}
             <span class="badge badge-warning">Boundary</span>
@@ -295,6 +342,60 @@
   <p style="color:var(--fg-muted);">No mutations detected in either allele.</p>
   {% endif %}
 </section>
+
+{% if muc1_fs_summary %}
+<!-- ════════════════════════════════════════════════════════
+     4.5 EXPLORATORY MUC1-FS TRANSLATION METRICS (RESEARCH-USE ONLY)
+     ════════════════════════════════════════════════════════ -->
+<section aria-label="Exploratory MUC1-fs translation metrics">
+  <h2>MUC1-fs Translation &amp; Length Metrics <span class="badge badge-info">Exploratory / Research-Use Only</span></h2>
+  <p style="color:var(--fg-muted);font-size:0.9rem;">{{ muc1_fs_summary.exploratory_note }}</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Reading frame</th>
+        <th>Canonical MUC1-fs</th>
+        <th>Exon-2 PTC</th>
+        <th>WT / Mutant repeats</th>
+        <th>Frameshift unit / downstream</th>
+        <th>MUC1-fs VNTR + tail (aa)</th>
+        <th>Total VNTR (aa)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>{{ muc1_fs_summary.reading_frame_shift }}</code></td>
+        <td>
+          {% if muc1_fs_summary.produces_muc1_fs %}
+            <span class="badge badge-danger">Yes</span>
+          {% elif muc1_fs_summary.premature_stop_before_canonical_ptc %}
+            <span class="badge badge-warning">No (premature stop)</span>
+          {% else %}
+            <span class="badge badge-success">No</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if muc1_fs_summary.ptc_in_exon2 %}
+            {{ "+" if muc1_fs_summary.ptc_offset_post_vntr_bp >= 0 else "" }}{{ muc1_fs_summary.ptc_offset_post_vntr_bp }} bp{% if muc1_fs_summary.premature_stop_before_canonical_ptc %} (premature){% endif %}
+          {% else %}
+            None
+          {% endif %}
+        </td>
+        <td>{{ muc1_fs_summary.wt_allele_repeats if muc1_fs_summary.wt_allele_repeats is not none else "—" }} / {{ muc1_fs_summary.mutant_allele_repeats if muc1_fs_summary.mutant_allele_repeats is not none else "—" }}</td>
+        <td>{{ muc1_fs_summary.frameshift_repeat_index if muc1_fs_summary.frameshift_repeat_index is not none else "—" }} / {{ muc1_fs_summary.downstream_frameshifted_repeats }}</td>
+        <td>{{ muc1_fs_summary.muc1_fs_translated_aa }} ({{ muc1_fs_summary.muc1_fs_vntr_aa }} + {{ muc1_fs_summary.post_vntr_fs_tail_aa }})</td>
+        <td>{{ muc1_fs_summary.total_vntr_aa }}</td>
+      </tr>
+    </tbody>
+  </table>
+  {% if muc1_fs_summary.localization_dispersion_qc %}
+  {% set disp = muc1_fs_summary.localization_dispersion_qc %}
+  <p style="color:var(--fg-muted);font-size:0.85rem;margin-top:0.5rem;">
+    Localization dispersion QC ({{ disp.status }}): median unit {{ disp.median_repeat_index }}, IQR {{ disp.iqr_units }}, MAD {{ disp.mad_units }} (n={{ disp.n_reads }}).
+  </p>
+  {% endif %}
+</section>
+{% endif %}
 
 <!-- ════════════════════════════════════════════════════════
      5. QUALITY METRICS
@@ -465,134 +566,8 @@ const tableJson = {{ igv.table_json | safe }};
 const sessionDictionary = {{ igv.session_dictionary | safe }};
 // Locus names to open first (detected mutations), in table order; else the first row.
 const preferredRowNames = {{ igv.preferred_rows | default([]) | tojson }};
-
-function initialRowIndex() {
-    if (!tableJson || !tableJson.rows) return 0;
-    const found = tableJson.rows.findIndex(function (rowData) {
-        return preferredRowNames.indexOf(String(rowData[rowData.length - 1])) !== -1;
-    });
-    return found === -1 ? 0 : found;
-}
 const IGV_GZ_B64 = "{{ igv_payload }}";
-let igvBrowser = null;
-
-function describeRow(headers, rowData) {
-    const parts = [];
-    for (let i = 1; i < headers.length; i++) {
-        parts.push(headers[i] + " " + rowData[i]);
-    }
-    return parts.join(", ");
-}
-
-function selectRow(row, button) {
-    document.querySelectorAll("#variant_table tbody tr").forEach(function (candidate) {
-        const selected = candidate === row;
-        candidate.setAttribute("aria-selected", String(selected));
-        const candidateBtn = candidate.querySelector("button");
-        if (candidateBtn) candidateBtn.textContent = selected ? "Showing" : "Show";
-    });
-    button.focus();
-}
-
-function showSession(row, button) {
-    const session = sessionDictionary[row.dataset.id];
-    if (!igvBrowser || !session) return;
-    igvBrowser.loadSession({url: session}).then(function () {
-        selectRow(row, button);
-    });
-}
-
-function initTable() {
-    const host = document.getElementById("tableSelectorDiv");
-    if (!host || !tableJson || !tableJson.headers || !tableJson.rows) return;
-    const table = document.createElement("table");
-    table.id = "variant_table";
-    const head = table.createTHead();
-    const headerRow = head.insertRow();
-    const viewHeader = document.createElement("th");
-    viewHeader.scope = "col";
-    viewHeader.textContent = "View";
-    headerRow.appendChild(viewHeader);
-
-    tableJson.headers.slice(1).forEach(function (header) {
-        const cell = document.createElement("th");
-        cell.scope = "col";
-        cell.textContent = header;
-        headerRow.appendChild(cell);
-    });
-
-    const body = table.createTBody();
-    const initial = initialRowIndex();
-    tableJson.rows.forEach(function (rowData, rowIndex) {
-        const row = body.insertRow();
-        row.dataset.id = rowData[0];
-        row.setAttribute("aria-selected", String(rowIndex === initial));
-        const action = row.insertCell();
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = rowIndex === initial ? "Showing" : "Show";
-        button.setAttribute("aria-label", button.textContent + " " + describeRow(tableJson.headers, rowData));
-        button.addEventListener("click", function () {
-            showSession(row, button);
-        });
-        action.appendChild(button);
-
-        rowData.slice(1).forEach(function (value) {
-            const cell = row.insertCell();
-            cell.textContent = value;
-        });
-    });
-    host.appendChild(table);
-}
-
-function setIgvState(message) {
-    const state = document.getElementById("igvState");
-    if (state) state.textContent = message;
-}
-
-async function loadIgv() {
-    if (typeof IGV_GZ_B64 === "undefined" || typeof DecompressionStream === "undefined") {
-        return null;
-    }
-    const bytes = Uint8Array.from(atob(IGV_GZ_B64), function (c) { return c.charCodeAt(0); });
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-    const source = await new Response(stream).text();
-    (0, eval)(source);
-    return window.igv;
-}
-
-document.addEventListener("DOMContentLoaded", function () {
-    initTable();
-    if (typeof sessionDictionary !== "undefined" && Object.keys(sessionDictionary).length > 0) {
-        loadIgv().then(function (igv) {
-            if (!igv) {
-                setIgvState("The alignment browser library is unavailable. The variant table remains complete.");
-                return;
-            }
-            const igvDiv = document.getElementById("igvDiv");
-            if (!igvDiv) return;
-            const firstKey = tableJson && tableJson.rows && tableJson.rows.length
-                ? String(tableJson.rows[initialRowIndex()][0])
-                : Object.keys(sessionDictionary)[0];
-            const options = {
-                sessionURL: sessionDictionary[firstKey],
-                showChromosomeWidget: false,
-                showCenterGuide: true,
-                search: false,
-                loadDefaultGenomes: false,
-            };
-            igv.createBrowser(igvDiv, options).then(function (browser) {
-                igvBrowser = browser;
-                const state = document.getElementById("igvState");
-                if (state) state.remove();
-            }).catch(function (error) {
-                setIgvState("The alignment browser could not be started: " + String(error));
-            });
-        }).catch(function (error) {
-            setIgvState("The alignment browser could not be loaded: " + String(error));
-        });
-    }
-});
+{% include "report_igv.js" %}
 </script>
 {% endif %}
 

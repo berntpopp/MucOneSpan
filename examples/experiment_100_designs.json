@@ -1372,14 +1372,14 @@
     },
     {
       "design_id": 65,
-      "name": "mut_typ_insg_pos58_50_70_h1",
+      "name": "mut_typ_insg_50_70_h1",
       "split": "dev",
       "category": "typical_named_mutation",
       "lengths": [
         50,
         70
       ],
-      "mutation": "insG_pos58",
+      "mutation": "insG",
       "targets": [
         [
           1,
@@ -1395,14 +1395,14 @@
     },
     {
       "design_id": 66,
-      "name": "mut_typ_insg_pos58_50_70_h2",
+      "name": "mut_typ_insg_50_70_h2",
       "split": "dev",
       "category": "typical_named_mutation",
       "lengths": [
         50,
         70
       ],
-      "mutation": "insG_pos58",
+      "mutation": "insG",
       "targets": [
         [
           2,

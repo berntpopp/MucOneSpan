@@ -186,3 +186,50 @@ def test_run_tool_timeout_raises_and_cleans_up(mocker):
         run_tool(["sleep", "10"], timeout=0.1)
 
     assert killpg_mock.called
+
+
+def test_run_tool_iter_timeout_kills_hanging_subprocess():
+    import sys
+
+    from muc_one_span.tools import run_tool_iter
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        list(run_tool_iter([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.15))
+
+
+def test_run_tool_iter_caps_stderr_to_1mib():
+    import sys
+
+    from muc_one_span.tools import _MAX_STDERR_CHARS, run_tool_iter
+
+    script = (
+        "import sys; sys.stderr.write('A' * 1500000 + 'TAIL_MARKER'); "
+        "sys.stderr.flush(); sys.exit(1)"
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        list(run_tool_iter([sys.executable, "-c", script]))
+    msg = str(exc_info.value)
+    assert "stderr truncated to last 1 MiB" in msg
+    assert "TAIL_MARKER" in msg
+    assert len(msg) < _MAX_STDERR_CHARS + 512
+
+
+def test_run_tool_iter_not_found_raises():
+    from muc_one_span.tools import run_tool_iter
+
+    with pytest.raises(FileNotFoundError, match="Tool not found"):
+        list(run_tool_iter(["nonexistent_tool_xyz_iter"]))
+
+
+def test_run_tool_iter_waits_for_clean_exit_after_stdout_eof():
+    import sys
+
+    from muc_one_span.tools import run_tool_iter
+
+    script = (
+        "import os, sys, time; "
+        "sys.stdout.write('ok\\n'); sys.stdout.flush(); "
+        "os.close(1); time.sleep(0.35); sys.exit(0)"
+    )
+    lines = list(run_tool_iter([sys.executable, "-c", script], timeout=5.0))
+    assert lines == ["ok\n"]
