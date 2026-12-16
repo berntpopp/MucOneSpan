@@ -232,7 +232,7 @@ def _run_hybrid(
 
     report_igv = settings.run.report_igv != "off"
     igv = report_igv or settings.run.igv_session
-    tools = ["samtools"] if Path(input_path).suffix.lower() == ".bam" else []
+    tools = ["samtools"] if Path(input_path).suffix.lower() in {".bam", ".cram"} else []
     if igv:
         tools = list(dict.fromkeys([*tools, *HYBRID_IGV_TOOLS]))
     if report_igv:
@@ -272,7 +272,12 @@ def _run_hybrid(
         bam_path=None,
         fasta_path=out / "hybrid_references.fa",
         annotate=partial(
-            annotate_read_support, rd=rd, members=hybrid.members, settings=settings.hybrid
+            annotate_read_support,
+            rd=rd,
+            members=hybrid.members,
+            settings=settings.hybrid,
+            projections=hybrid.projections,
+            threads=settings.run.threads,
         ),
         extra_summary={"hybrid": hybrid.block},
         igv_tracks=igv_tracks,

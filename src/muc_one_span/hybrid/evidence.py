@@ -36,12 +36,13 @@ from __future__ import annotations
 import math
 import random
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from muc_one_span.config import RepeatDictionary
 from muc_one_span.hybrid.align import Columns, edit_distance, global_columns
-from muc_one_span.hybrid.polish import _runs, polish, run_observation
+from muc_one_span.hybrid.polish import _runs, polish
 from muc_one_span.hybrid.stutter import (
     MIN_RUN,
     allele_profiles_from_counts,
@@ -58,28 +59,87 @@ from muc_one_span.settings import HybridSettings
 # unrounded values).
 FRACTION_DECIMALS = 3
 LLR_DECIMALS = 1
+_PARALLEL_PROJ_MIN = 32
+_PROJ_CHUNK_SIZE = 256
 
 
-def residual_sites(cons: str, reads: list[str], af: float, *, min_run: int) -> list[dict[str, Any]]:
+def _iter_projected_reads(
+    cons: str,
+    seqs: Sequence[str],
+    precomputed: Mapping[str, Columns],
+    threads: int,
+) -> Iterator[tuple[int, Columns]]:
+    """Yield ``(index, Columns)`` in order, reusing ``precomputed`` in bounded-RAM chunks."""
+    if not seqs:
+        return
+    n = len(seqs)
+    missing_est = sum(1 for s in seqs if s not in precomputed) if precomputed else n
+    if threads > 1 and missing_est >= _PARALLEL_PROJ_MIN:
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            for start in range(0, n, _PROJ_CHUNK_SIZE):
+                chunk = seqs[start : start + _PROJ_CHUNK_SIZE]
+                missing = [s for s in dict.fromkeys(chunk) if s not in precomputed]
+                local = (
+                    dict(
+                        zip(
+                            missing,
+                            pool.map(lambda s: global_columns(s, cons), missing),
+                            strict=True,
+                        )
+                    )
+                    if missing
+                    else {}
+                )
+                for offset, s in enumerate(chunk):
+                    yield start + offset, precomputed[s] if s in precomputed else local[s]
+    else:
+        for start in range(0, n, _PROJ_CHUNK_SIZE):
+            chunk = seqs[start : start + _PROJ_CHUNK_SIZE]
+            local = {
+                s: global_columns(s, cons) for s in dict.fromkeys(chunk) if s not in precomputed
+            }
+            for offset, s in enumerate(chunk):
+                yield start + offset, precomputed[s] if s in precomputed else local[s]
+
+
+def residual_sites(
+    cons: str,
+    reads: list[str],
+    af: float,
+    *,
+    min_run: int,
+    precomputed: Mapping[str, Columns] | None = None,
+    threads: int = 1,
+) -> list[dict[str, Any]]:
     """Consensus columns where one non-consensus base/deletion reaches ``af``.
 
     Columns inside consensus homopolymer runs ``>= min_run`` are skipped: an indel in
     a run has no unique column, so its per-column frequency is not a mixture signal.
     """
+    if not cons or not reads:
+        return []
     in_run = {i for s, e, _ in _runs(cons, min_run) for i in range(s, e)}
-    counts: list[Counter[str | None]] = [Counter() for _ in cons]
-    for read in reads:
-        for pos, base in enumerate(global_columns(read, cons).cols):
-            counts[pos][base] += 1
+    active_pos = [pos for pos in range(len(cons)) if pos not in in_run]
+    if not active_pos:
+        return []
+    counts: list[dict[str | None, int]] = [{} for _ in cons]
+    for _idx, proj in _iter_projected_reads(cons, reads, precomputed or {}, threads):
+        pcols = proj.cols
+        for pos in active_pos:
+            c = counts[pos]
+            base = pcols[pos]
+            c[base] = c.get(base, 0) + 1
     out = []
-    for pos, c in enumerate(counts):
-        if pos in in_run or not c:
+    for pos in active_pos:
+        c = counts[pos]
+        if not c:
             continue
         tot = sum(c.values())
-        for base, n in c.most_common():
-            if base != cons[pos] and n / tot >= af:
+        ref_b = cons[pos]
+        for base, n in sorted(c.items(), key=lambda kv: -kv[1]):
+            if base != ref_b and n / tot >= af:
                 af_obs = round(n / tot, FRACTION_DECIMALS)
-                out.append({"pos": pos, "ref": cons[pos], "alt": base, "af": af_obs, "n": tot})
+                out.append({"pos": pos, "ref": ref_b, "alt": base, "af": af_obs, "n": tot})
                 break
     return out
 
@@ -408,12 +468,15 @@ def event_read_support(
     reads: list[tuple[str, str]],
     rd: RepeatDictionary,
     settings: HybridSettings,
+    *,
+    precomputed: Mapping[str, Columns] | None = None,
+    threads: int = 1,
 ) -> dict[int, dict[str, Any]]:
     """Read-level support per detected mutation (keyed by its index in the classification).
 
     ``reads`` are (sequence, strand) pairs of spanning reads assigned to this allele,
-    already oriented to the consensus. Streams ``global_columns`` one read at a time so
-    peak memory stays O(1) per read instead of holding every projected ``Columns`` list.
+    already oriented to the consensus. Reuses ``precomputed`` ``Columns`` where present
+    and projects missing reads in bounded-memory chunks across ``threads``.
     """
     mutations = classification.get("mutations_detected", [])
     if not mutations:
@@ -456,19 +519,53 @@ def event_read_support(
                 peer_runs.append((st, e, b, length))
                 run_counts[(st, e)] = defaultdict(Counter)
 
+    n_cons = len(cons)
+    hp_fast = [
+        (
+            idx,
+            st,
+            e,
+            cons[st],
+            cons[st - 1] if st > 0 else None,
+            cons[e] if e < n_cons else None,
+        )
+        for idx, (st, e, _b, _d) in hp_specs.items()
+    ]
+    peer_fast = [
+        (
+            st,
+            e,
+            cons[st],
+            cons[st - 1] if st > 0 else None,
+            cons[e] if e < n_cons else None,
+            run_counts[(st, e)],
+        )
+        for st, e, _b, _length in peer_runs
+    ]
     cap = settings.hp_max_run_len
-    for seq, strand in reads:
-        proj = global_columns(seq, cons)
-        for idx, (st, e, _b, _d) in hp_specs.items():
-            obs = run_observation(seq, proj, cons, st, e)
-            if obs is not None:
+    seqs = [seq for seq, _strand in reads]
+    for idx_r, proj in _iter_projected_reads(cons, seqs, precomputed or {}, threads):
+        seq, strand = reads[idx_r]
+        pcols = proj.cols
+        pt2q = proj.t2q
+        for idx, st, e, b, lb, rb in hp_fast:
+            if (lb is not None and pcols[st - 1] != lb) or (rb is not None and pcols[e] != rb):
+                continue
+            left = pt2q[st - 1] + 1 if st > 0 else pt2q[st]
+            right = pt2q[e]
+            obs = right - left if right > left else 0
+            if obs == 0 or (seq[left] == b if obs == 1 else seq.count(b, left, right) == obs):
                 hp_obs[idx].append((strand, obs))
-        for st, e, _b, _length in peer_runs:
-            obs = run_observation(seq, proj, cons, st, e)
-            if obs is not None:
-                run_counts[(st, e)][strand][obs if obs < cap else cap] += 1
+        for st, e, b, lb, rb, rc_map in peer_fast:
+            if (lb is not None and pcols[st - 1] != lb) or (rb is not None and pcols[e] != rb):
+                continue
+            left = pt2q[st - 1] + 1 if st > 0 else pt2q[st]
+            right = pt2q[e]
+            obs = right - left if right > left else 0
+            if obs == 0 or (seq[left] == b if obs == 1 else seq.count(b, left, right) == obs):
+                rc_map[strand][obs if obs < cap else cap] += 1
         for idx, (_start, _end, _parent, lo, hi) in comp_specs.items():
-            comp_pieces[idx].append((seq[proj.t2q[lo] : proj.t2q[hi]], strand))
+            comp_pieces[idx].append((seq[pt2q[lo] : pt2q[hi]], strand))
 
     runs_by_class: defaultdict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
     for st, e, b, length in peer_runs:
