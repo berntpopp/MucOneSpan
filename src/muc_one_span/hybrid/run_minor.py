@@ -142,6 +142,13 @@ def _capped(counter: Counter[int], s: HybridSettings) -> Counter[int]:
     return out
 
 
+_CANONICAL_EXTRAP_MAX_LEN = 8
+_LONG_MODAL_MIN_STRAND = 10
+_LONG_MODAL_PEER_MIN_LEN = 5
+_LONG_MODAL_MIN_PEER_OBS = 20
+_LONG_MODAL_PURITY_DIFF = 0.10
+
+
 def _profiles(
     peers: _Peers, site: Site, major: int, minor: int, strand: str, s: HybridSettings
 ) -> tuple[list[float], list[float]]:
@@ -163,6 +170,16 @@ def _profiles(
     if s.hp_stutter_model == "shift":
         # The pre-15f model (rule 4): the major length's own peers, moved to the minor.
         return shift(raw, minor - major), raw
+    # Prevent multi-step geometric extrapolation collapse on isolated unmeasured long runs
+    # (e.g. benign C10/C13 vs C7 peers) without blinding canonical <=8 runs or lengthening events.
+    if major > _CANONICAL_EXTRAP_MAX_LEN and measured(major) is None:
+        measured_lens = [ln for ln in range(2, s.hp_max_run_len + 1) if measured(ln) is not None]
+        if measured_lens and major > max(measured_lens) + 1:
+            nearest = min(measured_lens, key=lambda ln: (abs(ln - major), ln))
+            base_prof = measured(nearest)
+            assert base_prof is not None
+            major_profile = shift(base_prof, major - nearest)
+            return shift(major_profile, minor - major), major_profile
     major_profile = nearest_profile(measured, major, s) or raw
     return event_profile(measured, major_profile, minor, major, s), major_profile
 
@@ -355,6 +372,41 @@ def length_aware_share_bound(
     return share_lower_bound_weighted(_mixture_buckets(peers, site, alleles, s), alpha)
 
 
+def _cleaner_strand_long_major(peers: _Peers, site: Site, base: str, major: int) -> int:
+    """Resolve an isolated long (>8) run's major length via the cleaner strand's median."""
+    from muc_one_span.hybrid.polish import _median_run_length
+
+    per = peers.site.get(site, {})
+    cp, cm = per.get("+"), per.get("-")
+    if (
+        not cp
+        or not cm
+        or sum(cp.values()) < _LONG_MODAL_MIN_STRAND
+        or sum(cm.values()) < _LONG_MODAL_MIN_STRAND
+    ):
+        return major
+    mp_tot = lp_tot = mm_tot = lm_tot = 0
+    for (b, ln), n_runs in peers.cls_n.items():
+        if b != base or ln < _LONG_MODAL_PEER_MIN_LEN or n_runs <= 0:
+            continue
+        _, pc = peers.counter(b, ln, "+", site)
+        _, mc = peers.counter(b, ln, "-", site)
+        if pc:
+            mp_tot += pc.most_common(1)[0][1]
+            lp_tot += sum(pc.values())
+        if mc:
+            mm_tot += mc.most_common(1)[0][1]
+            lm_tot += sum(mc.values())
+    if lp_tot < _LONG_MODAL_MIN_PEER_OBS or lm_tot < _LONG_MODAL_MIN_PEER_OBS:
+        return major
+    pur_p, pur_m = mp_tot / lp_tot, mm_tot / lm_tot
+    if pur_p - pur_m >= _LONG_MODAL_PURITY_DIFF:
+        return _median_run_length(list(cp.elements()), major)
+    if pur_m - pur_p >= _LONG_MODAL_PURITY_DIFF:
+        return _median_run_length(list(cm.elements()), major)
+    return major
+
+
 def run_minor_sites(
     clean: Clean,
     strands: list[str],
@@ -398,21 +450,24 @@ def run_minor_sites(
                 max_measured[base] = ln
     for site, per in peers.site.items():
         base, major = modal[site]
-        # Beyond max_measured + 1 with zero peer runs (e.g. benign C10/C13 runs vs C7 peers),
-        # multi-step geometric stutter extrapolation collapses the major profile.
-        if (
+        unmeasured_long = (
             settings.hp_stutter_model == "length"
             and base in max_measured
-            and major > max_measured[base] + 1
+            and major > max(max_measured[base] + 1, _CANONICAL_EXTRAP_MAX_LEN)
             and peers.counter(base, major, "+", site)[0] < settings.hp_stutter_min_class_runs
-        ):
-            continue
+        )
+        if unmeasured_long:
+            major = _cleaner_strand_long_major(peers, site, base, major)
         c: Counter[int] = Counter()
         for counter in per.values():
             c.update(counter)
         best: tuple[float, float, int] | None = None
         for minor, n in c.items():
             if minor == major or n < settings.phase_min_minor_reads:
+                continue
+            # Suppress only unmodelable multi-step shortening stutter on isolated >8 runs;
+            # never skip canonical <=8 runs or lengthening minorities (e.g. C10->C11 insCCCC).
+            if unmeasured_long and minor < major:
                 continue
             if abs(minor - major) > settings.phase_run_bg_window:
                 continue

@@ -115,7 +115,6 @@ UNIT_COLORS = {
     "after": "180,83,9",
     "mutation": "185,28,28",
 }
-VARIANT_PREFIX = "?"
 MUTATED_SUFFIX = "m"
 
 

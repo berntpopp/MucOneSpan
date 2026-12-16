@@ -345,3 +345,37 @@ def test_homopolymer_vote_strand_aware_recovers_long_c_run_under_asymmetric_stut
     # Strand-aware vote identifies '-' as cleaner across peer C7 runs and recovers exact C11.
     aware, changes = homopolymer_vote(base_cons, reads, min_len=4, full_strands=strands)
     assert aware == expected and changes == 1
+
+
+def test_homopolymer_vote_strand_aware_50_50_tie_breaks_toward_pooled_not_draft() -> None:
+    """Under skewed strand depth (100 '+' C7 vs 10 '-' tied 5 C7 / 5 C8), a stale C8 draft
+    must not win the '-' 5/5 tie over pooled=7."""
+    draft_c8 = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 8 + "GATAC"
+    )
+    true_c7 = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GATAC"
+    )
+
+    def _make(c1: int, c2: int, c3: int, target: int) -> str:
+        return (
+            "GATAC"
+            + "C" * c1
+            + "GTTAC"
+            + "C" * c2
+            + "GTTAC"
+            + "C" * c3
+            + "GTTAC"
+            + "C" * target
+            + "GATAC"
+        )
+
+    # '+' strand: 100 reads all C7 on target, noisy (~50% exact) on peer C7 runs.
+    plus_reads = [_make(6, 7, 5, 7)] * 50 + [_make(7, 6, 6, 7)] * 50
+    # '-' strand: 10 reads, 100% pure on peer C7 runs, exact 5/5 tie between C7 and C8 on target.
+    minus_reads = [_make(7, 7, 7, 7)] * 5 + [_make(7, 7, 7, 8)] * 5
+    reads = plus_reads + minus_reads
+    strands = ["+"] * len(plus_reads) + ["-"] * len(minus_reads)
+
+    aware, changes = homopolymer_vote(draft_c8, reads, min_len=4, full_strands=strands)
+    assert aware == true_c7 and changes == 1

@@ -27,7 +27,14 @@ from typing import Any, NamedTuple
 
 from muc_one_span.classify import classify_sequence
 from muc_one_span.config import RepeatDictionary
-from muc_one_span.hybrid.lengths import LengthModel, LengthPeak, smear_guarded, window_bp
+from muc_one_span.hybrid.known_events import KnownEventSites, known_event_sites
+from muc_one_span.hybrid.lengths import (
+    GATE_RELEVANT_REJECTIONS,
+    LengthModel,
+    LengthPeak,
+    smear_guarded,
+    window_bp,
+)
 from muc_one_span.hybrid.poa import PoaBackend, get_backend
 from muc_one_span.hybrid.polish import consensus_concordance, draft_consensus, polish
 from muc_one_span.hybrid.slippage_qc import (
@@ -45,8 +52,8 @@ SLIPPAGE_OFFSETS = (-1, -2, 1)
 FLANK_SUBCLONE_OFFSETS = (-1, 1)
 FLANK_SUBCLONE_MIN_PARENT_FRAC = 0.05
 SLIPPAGE_OFFSET_TOL_UNITS = 0.35
-# Strictly < 0.5 so shadow and parent core bands never overlap (dead zone = 0.2 * unit_bp).
-SLIPPAGE_CORE_HALF_UNITS = 0.4
+# Strictly < 0.5 so shadow and parent core bands never overlap while still capturing -1u ins25bp (+25bp).
+SLIPPAGE_CORE_HALF_UNITS = 0.48
 SLIPPAGE_MAX_TERMINAL_EDITS = 2
 SLIPPAGE_TERMINAL_UNITS = 2
 SLIPPAGE_MAX_EXCESS_EDIT_FRAC = 0.001
@@ -262,47 +269,38 @@ def _parent_benign_repeats(
 def _flank_band_flagged(
     band_cons: str,
     parents: Sequence[str],
-    unit_bp: int,
     repeat_dict: RepeatDictionary | None,
     cls_cache: dict[str, dict[str, Any]],
     het: ShadowHet,
+    benign_idx: set[int],
 ) -> bool:
     """True when a ±1u flank band carries a novel MUC1-fs/frameshift or stacked mosaic signal."""
-    benign_idx = (
-        _parent_benign_repeats(parents, repeat_dict, cls_cache) if het.col_hits > 2 else set()
-    )
+    if het.flagged:
+        return True
     if repeat_dict is None:
-        if all((len(band_cons) - len(pc)) % 3 != 0 for pc in parents):
-            return True
-    else:
-        band_cls = classify_sequence(band_cons, repeat_dict)
-        if (band_cls.get("muc1_fs") or {}).get("produces_muc1_fs") is True and not any(
-            _same_classification_profile(
-                band_cls, cls_cache.setdefault(pc, classify_sequence(pc, repeat_dict))
+        return all((len(band_cons) - len(pc)) % 3 != 0 for pc in parents)
+    band_cls = classify_sequence(band_cons, repeat_dict)
+    if (band_cls.get("muc1_fs") or {}).get("produces_muc1_fs") is True and not any(
+        _same_classification_profile(
+            band_cls, cls_cache.setdefault(pc, classify_sequence(pc, repeat_dict))
+        )
+        for pc in parents
+    ):
+        b_muts = [m for m in band_cls.get("mutations_detected", []) if m.get("produces_muc1_fs")]
+        # Random-deletion slippage across a parent benign_inframe long run (e.g. C13 + C7)
+        # can average to C11 at the same locus without a real frameshift subclone.
+        if not (
+            het.col_hits > 2
+            and benign_idx
+            and b_muts
+            and all(
+                isinstance(bm.get("repeat_index"), int)
+                and any(abs(bm["repeat_index"] - bi) <= 1 for bi in benign_idx)
+                for bm in b_muts
             )
-            for pc in parents
         ):
-            b_muts = [
-                m for m in band_cls.get("mutations_detected", []) if m.get("produces_muc1_fs")
-            ]
-            # Random-deletion slippage across a parent benign_inframe long run (e.g. C13 + C7)
-            # can average to C11 at the same locus without a real frameshift subclone.
-            if not (
-                benign_idx
-                and b_muts
-                and all(
-                    isinstance(bm.get("repeat_index"), int)
-                    and any(abs(bm["repeat_index"] - bi) <= 1 for bi in benign_idx)
-                    for bm in b_muts
-                )
-            ):
-                return True
-    if het.col_hits <= 2:
-        return het.ins_hit or het.clean_run_hit or het.impure_run_hit
-    return any(
-        not any(abs((pos // unit_bp + 1) - bi) <= 1 for bi in benign_idx)
-        for pos in het.clean_long_run_positions
-    )
+            return True
+    return False
 
 
 def _flag_flank_subclones(
@@ -314,6 +312,8 @@ def _flag_flank_subclones(
     unit_bp: int,
     repeat_dict: RepeatDictionary | None,
     poa_backend: PoaBackend | None,
+    known: KnownEventSites,
+    repeat_seqs: set[str] | None,
 ) -> None:
     """Detect pathogenic/frameshifted ±1u subclones absorbed into an accepted parent peak flank."""
     tol_bp = SLIPPAGE_OFFSET_TOL_UNITS * unit_bp
@@ -324,10 +324,11 @@ def _flag_flank_subclones(
         min_band = max(
             settings.min_peak_reads, int(FLANK_SUBCLONE_MIN_PARENT_FRAC * parent.support)
         )
-        # Cheap pre-check before POA: need enough reads near ±1u of the peak.
+        # Cheap pre-check before POA: 0.35u lower bound keeps -1u ins25bp (+25bp from -1u)
+        # even when ONT deletion bias shifts parent.center_bp downward.
         if (
             sum(
-                0.5 * unit_bp <= abs(sp.length - parent.center_bp) <= 1.8 * unit_bp
+                0.35 * unit_bp <= abs(sp.length - parent.center_bp) <= 1.8 * unit_bp
                 for sp in available
             )
             < min_band
@@ -345,11 +346,14 @@ def _flag_flank_subclones(
             sum(m.strand == "+" for m in parent.members) >= settings.hp_min_strand_reads
             and sum(m.strand == "-" for m in parent.members) >= settings.hp_min_strand_reads
         )
+        benign_idx = _parent_benign_repeats(parents, repeat_dict, cls_cache)
 
         for delta in FLANK_SUBCLONE_OFFSETS:
             band_center = ref_bp + delta * unit_bp
             if any(abs(q.center_bp - band_center) <= tol_bp for q in model.peaks) or any(
-                abs(float(r["center_bp"]) - band_center) <= tol_bp for r in model.rejected
+                (r.get("reason") in GATE_RELEVANT_REJECTIONS or r.get("reason") == SLIPPAGE_REASON)
+                and abs(float(r["center_bp"]) - band_center) <= tol_bp
+                for r in model.rejected
             ):
                 continue
             band_reads = _exclusive_core_reads(
@@ -358,7 +362,7 @@ def _flag_flank_subclones(
                 available,
                 settings,
                 unit_bp,
-                half_units=SLIPPAGE_OFFSET_TOL_UNITS,
+                half_units=SLIPPAGE_CORE_HALF_UNITS,
                 peak_centers=peak_centers,
             )
             if len(band_reads) < min_band:
@@ -369,16 +373,26 @@ def _flag_flank_subclones(
                 or not any(sp.strand == "-" for sp in band_reads)
             ):
                 continue
-            band_cons, band_sampled = _draft_and_polish(
+            band_cons, _ = _draft_and_polish(
                 band_reads, settings, poa_backend, seed_offset=2000 + p_idx * 10 + abs(delta)
             )
             # Skip Gaussian-tail parent reads whose consensus polishes back to 0u length.
             if all(
-                abs((len(band_cons) - len(pc)) - delta * unit_bp) >= unit_bp // 2 for pc in parents
+                abs((len(band_cons) - len(pc)) - delta * unit_bp) > unit_bp // 2 for pc in parents
             ):
                 continue
-            het = shadow_heterogeneity(band_cons, band_sampled, settings)
-            if _flank_band_flagged(band_cons, parents, unit_bp, repeat_dict, cls_cache, het):
+            het = shadow_heterogeneity(
+                band_cons,
+                band_reads,
+                settings,
+                unit_bp,
+                known=known,
+                repeat_seqs=repeat_seqs,
+                allow_col_snps=True,
+                benign_repeats=benign_idx,
+                seed_offset=2000 + p_idx * 10 + abs(delta),
+            )
+            if _flank_band_flagged(band_cons, parents, repeat_dict, cls_cache, het, benign_idx):
                 model.rejected.append(
                     {
                         "center_bp": round(band_center, 1),
@@ -417,6 +431,12 @@ def recognise_slippage(
     all_slippage_reads: list[SpanRead] = []
     verified_entries: list[dict[str, Any]] = []
     band_half = SLIPPAGE_CORE_HALF_UNITS * unit_bp
+    known = (
+        known_event_sites(repeat_dict, settings) if repeat_dict is not None else KnownEventSites()
+    )
+    repeat_seqs = (
+        {s.upper() for s in repeat_dict.repeats.values()} if repeat_dict is not None else None
+    )
 
     if settings.slippage_recognition and model.rejected:
         top_support = max(p.support for p in model.peaks)
@@ -460,10 +480,12 @@ def recognise_slippage(
                     continue
 
             core_ids = {id(sp) for sp in core_reads}
-            remaining = sum(
-                id(m) not in claimed_ids and id(m) not in core_ids for m in parent.members
-            )
-            if parent.members and remaining < settings.min_peak_reads:
+            if any(
+                pk.members
+                and sum(id(m) not in claimed_ids and id(m) not in core_ids for m in pk.members)
+                < settings.min_peak_reads
+                for pk in model.peaks
+            ):
                 continue
             poa_backend = poa_backend or get_backend(settings.poa_backend)
             parents = _parent_consensuses_for(
@@ -478,15 +500,25 @@ def recognise_slippage(
             if not parents:
                 continue
 
+            shadow_seed = 1000 + p_idx * 10 + abs(delta)
             shadow_cons, shadow_sampled = _draft_and_polish(
-                core_reads, settings, poa_backend, seed_offset=1000 + p_idx * 10 + abs(delta)
+                core_reads, settings, poa_backend, seed_offset=shadow_seed
             )
             concordance = consensus_concordance(
                 shadow_cons, [sp.seq for sp in shadow_sampled], None
             )
             if (
                 concordance < settings.slippage_min_concordance
-                or shadow_heterogeneity(shadow_cons, shadow_sampled, settings).any_hit
+                or shadow_heterogeneity(
+                    shadow_cons,
+                    core_reads,
+                    settings,
+                    unit_bp,
+                    known=known,
+                    repeat_seqs=repeat_seqs,
+                    allow_col_snps=False,
+                    seed_offset=shadow_seed,
+                ).flagged
             ):
                 continue
             ok, excess_edits = _match_parent_consensus(
@@ -519,6 +551,15 @@ def recognise_slippage(
             model.slippage_products.extend(all_slippage_reads)
 
     _flag_flank_subclones(
-        model, spans, claimed_ids, cached_parents, settings, unit_bp, repeat_dict, poa_backend
+        model,
+        spans,
+        claimed_ids,
+        cached_parents,
+        settings,
+        unit_bp,
+        repeat_dict,
+        poa_backend,
+        known,
+        repeat_seqs,
     )
     return SlippageCall(all_slippage_reads, len(verified_entries), verified_entries)

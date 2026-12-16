@@ -612,14 +612,11 @@ def localization_dispersion_qc(
     ordered = sorted(read_repeat_indices)
     med = float(statistics.median(ordered))
     mad = float(statistics.median([abs(x - med) for x in ordered]))
-    iqr = (
-        float(
-            statistics.quantiles(ordered, n=4, method="inclusive")[2]
-            - statistics.quantiles(ordered, n=4, method="inclusive")[0]
-        )
-        if n >= 2
-        else 0.0
-    )
+    if n >= 2:
+        q = statistics.quantiles(ordered, n=4, method="inclusive")
+        iqr = float(q[2] - q[0])
+    else:
+        iqr = 0.0
     anchor = consensus_repeat_index if consensus_repeat_index is not None else round(med)
     exact_frac = sum(x == anchor for x in ordered) / n
     within1_frac = sum(abs(x - anchor) <= 1 for x in ordered) / n

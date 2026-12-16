@@ -268,7 +268,8 @@ def test_run_minor_compares_unrounded_bounds_against_in_run_candidates(
 
 
 def test_unmeasured_long_run_beyond_measured_peers_is_not_extrapolated_falsely() -> None:
-    """An isolated benign C10 run (> max_measured C7 + 1) skips wild multi-step extrapolation."""
+    """Pure benign C10 run (> max_measured C7 + 1) suppresses unmodelable shortening stutter
+    without blinding lengthening C10->C11 pathogenic minorities."""
     peers_c7 = {("run", 10 + i * 60): ("C", 7) for i in range(4)}
     target = ("run", 300)
     meta = {**peers_c7, target: ("C", 10)}
@@ -277,8 +278,36 @@ def test_unmeasured_long_run_beyond_measured_peers_is_not_extrapolated_falsely()
     strands = []
     for idx in range(240):
         row = dict.fromkeys(peers_c7, 7)
-        # Broad realistic C10 intrinsic stutter (10: 60%, 9: 25%, 11: 15%) on pure C10 allele.
-        row[target] = 10 if idx % 20 < 12 else (9 if idx % 20 < 17 else 11)
+        # Pure C10: broad deletion stutter (9: 25%) and modest +1 stutter (11: 5%).
+        row[target] = 10 if idx % 20 < 14 else (9 if idx % 20 < 19 else 11)
         clean.append(row)
         strands.append("+" if idx % 2 == 0 else "-")
     assert run_minor_sites(clean, strands, meta, S, KNOWN) == []
+
+    # 82% C10 + 18% pathogenic insCCCC (C11) MUST be caught (never blinded).
+    clean_mut = []
+    for idx in range(240):
+        row = dict.fromkeys(peers_c7, 7)
+        row[target] = 11 if idx % 100 < 18 else (9 if idx % 20 == 19 else 10)
+        clean_mut.append(row)
+    got_c11 = run_minor_sites(clean_mut, strands, meta, S, KNOWN)
+    assert len(got_c11) == 1 and got_c11[0]["site"] == target and got_c11[0]["minor"] == 11
+
+
+@pytest.mark.parametrize(("major_len", "minor_len"), [(7, 8), (6, 7)])
+def test_run_minor_catches_canonical_pathogenic_minorities_when_max_measured_is_c4(
+    major_len: int, minor_len: int
+) -> None:
+    """Low-X alleles whose only >=200-read peer class is C4 must still catch C7->C8 and C6->C7."""
+    peers_c4 = {("run", 10 + i * 60): ("C", 4) for i in range(6)}
+    target = ("run", 500)
+    meta = {**peers_c4, target: ("C", major_len)}
+    clean = []
+    strands = []
+    for idx in range(180):
+        row = dict.fromkeys(peers_c4, 4)
+        row[target] = minor_len if idx % 100 < 18 else major_len
+        clean.append(row)
+        strands.append("+" if idx % 2 == 0 else "-")
+    got = run_minor_sites(clean, strands, meta, S, KNOWN)
+    assert len(got) == 1 and got[0]["site"] == target and got[0]["minor"] == minor_len

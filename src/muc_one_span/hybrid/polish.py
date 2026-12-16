@@ -227,8 +227,8 @@ def _strand_aware_run_length(
     pooled = _median_run_length(all_lengths, current)
     if len(lp) < _MIN_STRAND_VOTE_READS or len(lm) < _MIN_STRAND_VOTE_READS:
         return pooled
-    mp = _median_run_length(lp, current)
-    mm = _median_run_length(lm, current)
+    mp = _median_run_length(lp, pooled)
+    mm = _median_run_length(lm, pooled)
     if mp == mm:
         return pooled
     # Leave-one-out peer runs of the same base identify the non-stuttering strand in
