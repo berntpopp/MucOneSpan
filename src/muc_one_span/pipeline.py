@@ -112,6 +112,7 @@ def execute_pipeline(
     try:
         settings.reference_layout.validate_repeats(rd.repeats)
         settings.consensus.validate_flanks(rd.flanking_left, rd.flanking_right)
+        settings.allele_selection.validate_repeat_length(rd.repeat_length_bp)
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--config") from exc
     if settings.run.engine == LADDER_ENGINE and settings.run.igv_session:

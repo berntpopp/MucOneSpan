@@ -8,6 +8,57 @@ from pathlib import Path
 
 from muc_one_span.tools import run_tool
 
+_LOW_SUPPORT_FILTER = "LowSupport"
+_LOW_SUPPORT_HEADER = (
+    '##FILTER=<ID=LowSupport,Description="Total informative allele depth below haploid minimum">'
+)
+
+
+def _parse_ad(fmt: list[str], sample_fields: list[str]) -> tuple[str, list[int]]:
+    """Classify FORMAT/AD as absent, malformed, negative, zero, or present."""
+    if "AD" not in fmt:
+        return "absent", []
+    try:
+        raw = sample_fields[fmt.index("AD")]
+    except IndexError:
+        return "absent", []
+    if raw == ".":
+        return "absent", []
+    try:
+        depths = [int(value) for value in raw.split(",")]
+    except ValueError:
+        return "malformed", []
+    if any(depth < 0 for depth in depths):
+        return "negative", []
+    if len(depths) <= 1:
+        return "malformed", []
+    if sum(depths) == 0:
+        return "zero", depths
+    return "present", depths
+
+
+def _parse_af(fmt: list[str], sample_fields: list[str]) -> list[float]:
+    """Parse finite FORMAT/AF values, ignoring missing '.' entries."""
+    if "AF" not in fmt:
+        return []
+    try:
+        values = [
+            float(value) for value in sample_fields[fmt.index("AF")].split(",") if value != "."
+        ]
+    except (ValueError, IndexError):
+        return []
+    return [value for value in values if math.isfinite(value)]
+
+
+def _append_low_support_filter(current: str) -> str:
+    """Return FILTER string with LowSupport added cleanly."""
+    if current in ("PASS", "."):
+        return _LOW_SUPPORT_FILTER
+    parts = [part for part in current.split(";") if part]
+    if _LOW_SUPPORT_FILTER not in parts:
+        parts.append(_LOW_SUPPORT_FILTER)
+    return ";".join(parts)
+
 
 def filter_vcf(
     vcf_path: Path,
@@ -20,6 +71,7 @@ def filter_vcf(
     haploid_min_qual: float | None = None,
     haploid_alt_fraction: float = 0.5,
     haploid_ref_fraction: float = 0.2,
+    haploid_min_informative_ad: int = 3,
 ) -> Path:
     """Normalize and filter a VCF file with bcftools.
 
@@ -29,6 +81,9 @@ def filter_vcf(
     (haploid) alignments follow :func:`haploid_genotype`: ALT when the
     allele-specific AD fraction is >= ``haploid_alt_fraction``, REF when it is
     below ``haploid_ref_fraction``, otherwise the original genotype is kept.
+    Unphased calls whose informative ``FORMAT/AD`` total is below
+    ``haploid_min_informative_ad`` (or whose ``AD`` contains negative entries)
+    are rewritten to ``./.`` with ``FILTER=LowSupport``.
 
     Args:
         vcf_path: Path to input VCF (may be gzipped).
@@ -44,10 +99,15 @@ def filter_vcf(
         haploid_min_qual: QUAL threshold for length-partitioned calls; None uses min_qual.
         haploid_alt_fraction: Allele-specific ALT fraction at or above which GT becomes ALT.
         haploid_ref_fraction: ALT fraction below which GT becomes 0/0.
+        haploid_min_informative_ad: Minimum total informative AD required before
+            emitting a haploid 1/1 or 0/0 call as PASS (default 3).
 
     Returns:
         Path to the filtered, indexed VCF (``variants.vcf.gz``).
     """
+    if type(haploid_min_informative_ad) is not int or haploid_min_informative_ad < 1:
+        raise ValueError("haploid_min_informative_ad must be an integer >= 1")
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     norm_vcf = output_dir / "normalized.vcf.gz"
@@ -106,24 +166,65 @@ def filter_vcf(
         lines = run_tool(["bcftools", "view", str(filtered)]).splitlines()
         new_lines: list[str] = []
         modified = False
+        added_low_support = False
+        has_low_support_header = any(
+            line.startswith("##FILTER=<ID=LowSupport,") or line == "##FILTER=<ID=LowSupport>"
+            for line in lines
+        )
         for line in lines:
             fields = line.split("\t")
             if not line.startswith("#") and len(fields) >= 10:
                 fmt = fields[8].split(":")
                 sample_fields = fields[9].split(":")
-                target_gt = haploid_genotype(
-                    fmt,
-                    sample_fields,
-                    alt_fraction=haploid_alt_fraction,
-                    ref_fraction=haploid_ref_fraction,
-                )
-                if "GT" in fmt and target_gt is not None:
+                if "GT" in fmt:
                     gt_idx = fmt.index("GT")
-                    if sample_fields[gt_idx] != target_gt:
-                        sample_fields[gt_idx] = target_gt
-                        fields[9] = ":".join(sample_fields)
-                        modified = True
+                    current_gt = sample_fields[gt_idx] if gt_idx < len(sample_fields) else ""
+                    unphased = "|" not in current_gt
+                    ad_status, depths = _parse_ad(fmt, sample_fields)
+                    af_values = (
+                        _parse_af(fmt, sample_fields)
+                        if ad_status in ("absent", "malformed", "zero")
+                        else []
+                    )
+                    low_support = unphased and (
+                        ad_status == "negative"
+                        or (ad_status == "present" and sum(depths) < haploid_min_informative_ad)
+                        or (ad_status == "zero" and not af_values)
+                    )
+                    if low_support:
+                        added_low_support = True
+                        if gt_idx < len(sample_fields) and sample_fields[gt_idx] != "./.":
+                            sample_fields[gt_idx] = "./."
+                            fields[9] = ":".join(sample_fields)
+                            modified = True
+                        updated_filter = _append_low_support_filter(fields[6])
+                        if updated_filter != fields[6]:
+                            fields[6] = updated_filter
+                            modified = True
+                    else:
+                        target_gt = haploid_genotype(
+                            fmt,
+                            sample_fields,
+                            alt_fraction=haploid_alt_fraction,
+                            ref_fraction=haploid_ref_fraction,
+                            min_informative_ad=haploid_min_informative_ad,
+                        )
+                        if (
+                            target_gt is not None
+                            and gt_idx < len(sample_fields)
+                            and sample_fields[gt_idx] != target_gt
+                        ):
+                            sample_fields[gt_idx] = target_gt
+                            fields[9] = ":".join(sample_fields)
+                            modified = True
             new_lines.append("\t".join(fields))
+        if added_low_support and not has_low_support_header:
+            chrom_idx = next(
+                (i for i, item in enumerate(new_lines) if item.startswith("#CHROM\t")),
+                0,
+            )
+            new_lines.insert(chrom_idx, _LOW_SUPPORT_HEADER)
+            modified = True
         if modified:
             tmp_vcf = output_dir / "mod_haploid.vcf"
             tmp_vcf.write_text("\n".join(new_lines) + "\n")
@@ -145,6 +246,7 @@ def haploid_genotype(
     *,
     alt_fraction: float = 0.5,
     ref_fraction: float = 0.2,
+    min_informative_ad: int = 3,
 ) -> str | None:
     """Return the haploid genotype implied by allele-specific read support.
 
@@ -152,23 +254,23 @@ def haploid_genotype(
     reads supporting either allele: ``ALT_i / sum(AD)``. Reads supporting neither
     (for example other homopolymer lengths) count in DP but not in AD, so FORMAT/AF
     (ALT/DP) undercounts and is used only when AD is absent, malformed or zero.
+    Negative AD entries are rejected as uninformative, and AD support requires
+    ``sum(AD) >= min_informative_ad`` before emitting a genotype call.
     Returns None for the ambiguous band [ref_fraction, alt_fraction) or no evidence.
     """
+    if type(min_informative_ad) is not int or min_informative_ad < 1:
+        raise ValueError("min_informative_ad must be an integer >= 1")
+    ad_status, depths = _parse_ad(fmt, sample_fields)
+    if ad_status == "negative":
+        return None
     fractions: list[float] = []
-    if "AD" in fmt:
-        try:
-            depths = [int(value) for value in sample_fields[fmt.index("AD")].split(",")]
-        except (ValueError, IndexError):
-            depths = []
-        if len(depths) > 1 and sum(depths) > 0:
-            fractions = [depth / sum(depths) for depth in depths[1:]]
-    if not fractions and "AF" in fmt:
-        try:
-            fractions = [
-                float(value) for value in sample_fields[fmt.index("AF")].split(",") if value != "."
-            ]
-        except (ValueError, IndexError):
-            fractions = []
+    if ad_status == "present":
+        total_ad = sum(depths)
+        if total_ad < min_informative_ad:
+            return None
+        fractions = [depth / total_ad for depth in depths[1:]]
+    else:
+        fractions = _parse_af(fmt, sample_fields)
     if not fractions:
         return None
     best = max(fractions)

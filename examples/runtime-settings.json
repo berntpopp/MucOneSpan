@@ -77,7 +77,8 @@
     "haploid_alt_fraction": 0.5,
     "haploid_ref_fraction": 0.2,
     "stage_discordance_min_af": 0.5,
-    "stage_discordance_min_depth": 10
+    "stage_discordance_min_depth": 10,
+    "haploid_min_informative_ad": 3
   },
   "read_phasing": {
     "internal_downsampling": null,

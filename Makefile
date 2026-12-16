@@ -14,7 +14,7 @@ PYTEST_PARALLEL = -n $(PYTEST_WORKERS)
 # run in `test-unit`/`ci-check`, `test-fast` and their own CI job, never skipped.
 SWEEPS = safety_sweep
 
-.PHONY: help init install-uv install dev conda-setup test test-fast test-unit test-core test-core-cov test-sweeps test-int portable-check lint lint-fix format format-check type-check file-size workflow-check quality check ci-check docs-check security-check build-check hooks clean generate-testdata lock sync docker-build docker-test docker-smoke
+.PHONY: help init install-uv install dev conda-setup test test-fast test-unit test-core test-core-cov test-sweeps test-int portable-check lint lint-fix format format-check type-check file-size workflow-check quality check ci-check docs-check security-check security-check-runtime security-check-full build-check hooks clean generate-testdata lock sync docker-build docker-test docker-smoke
 
 help:  ## Show available commands
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "%-22s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -95,9 +95,20 @@ check: ci-check docs-check security-check build-check  ## Run all portable relea
 docs-check:  ## Build documentation with warnings treated as errors
 	$(UV_RUN) --extra docs mkdocs build --strict
 
-security-check:  ## Audit every locked extra against published Python advisories
+security-check-runtime:  ## Audit shipped runtime and all extras against published Python advisories
+	uv export --locked --no-default-groups --all-extras --no-emit-project --format requirements-txt --output-file .audit-requirements.txt --quiet
+	$(UV_RUN) --group security pip-audit -r .audit-requirements.txt --no-deps --disable-pip --strict
+
+security-check-full:  ## Audit full workspace and dev tools against published Python advisories (Python >=3.11)
 	uv export --locked --all-groups --all-extras --no-emit-project --format requirements-txt --output-file .audit-requirements.txt --quiet
-	$(UV_RUN) --group security pip-audit --disable-pip --require-hashes -r .audit-requirements.txt
+	$(UV_RUN) --group security pip-audit -r .audit-requirements.txt --no-deps --disable-pip --strict
+
+security-check: security-check-runtime  ## Audit locked runtime (and full workspace on Python >=3.11)
+	@if $(UV_RUN) --group security python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"; then \
+		$(MAKE) --no-print-directory security-check-full; \
+	else \
+		echo "Skipping full workspace audit on Python < 3.11 (Tier 2 requires Python >=3.11)."; \
+	fi
 
 build-check:  ## Build wheel/sdist and verify bundled resources in an isolated environment
 	uv build --clear

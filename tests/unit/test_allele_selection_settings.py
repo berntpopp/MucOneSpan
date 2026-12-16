@@ -269,7 +269,7 @@ def test_close_candidate_repeats_is_configurable(close: int | None, valid: bool)
     assert result.is_valid_second_allele is valid
 
 
-@pytest.mark.parametrize(("extra", "valid"), [(None, False), (1, True)])
+@pytest.mark.parametrize(("extra", "valid"), [(None, False), (0, True), (1, True)])
 def test_zero_primary_extra_reads_is_configurable(extra: int | None, valid: bool) -> None:
     d2 = DEFAULT.min_dominant_reads_hifi + 1
     scores = {f"r{i}": {"contig_50": 900, "contig_60": 1000} for i in range(d2)}
@@ -282,3 +282,40 @@ def test_zero_primary_extra_reads_is_configurable(extra: int | None, valid: bool
         zero_primary_extra_reads=extra,
     )
     assert result.is_valid_second_allele is valid
+
+
+def test_validate_repeat_length_checks_half_unit_boundary() -> None:
+    AlleleSelectionSettings(read_length_split_unit_tolerance_bp=29).validate_repeat_length(60)
+    with pytest.raises(ValueError, match="read_length_split_unit_tolerance_bp"):
+        AlleleSelectionSettings(read_length_split_unit_tolerance_bp=30).validate_repeat_length(60)
+
+
+def test_execute_pipeline_rejects_oversized_split_tolerance_before_tools(tmp_path: Path) -> None:
+    import click
+
+    from muc_one_span.pipeline import execute_pipeline
+    from muc_one_span.settings import RuntimeSettings
+
+    reads = tmp_path / "reads.fastq"
+    reads.touch()
+    settings = RuntimeSettings(
+        allele_selection=AlleleSelectionSettings(read_length_split_unit_tolerance_bp=30)
+    )
+    with (
+        patch("muc_one_span.tools.check_tools") as check_tools,
+        pytest.raises(click.BadParameter, match="read_length_split_unit_tolerance_bp"),
+    ):
+        execute_pipeline(
+            str(reads),
+            str(tmp_path / "out"),
+            None,
+            "",
+            4,
+            10,
+            5.0,
+            False,
+            "hifi",
+            None,
+            settings=settings,
+        )
+    check_tools.assert_not_called()
