@@ -178,45 +178,40 @@ def filter_vcf(
                 sample_fields = fields[9].split(":")
                 if "GT" in fmt:
                     gt_idx = fmt.index("GT")
-                    current_gt = sample_fields[gt_idx] if gt_idx < len(sample_fields) else ""
-                    unphased = "|" not in current_gt
-                    ad_status, depths = _parse_ad(fmt, sample_fields)
-                    af_values = (
-                        _parse_af(fmt, sample_fields)
-                        if ad_status in ("absent", "malformed", "zero")
-                        else []
-                    )
-                    low_support = unphased and (
-                        ad_status == "negative"
-                        or (ad_status == "present" and sum(depths) < haploid_min_informative_ad)
-                        or (ad_status == "zero" and not af_values)
-                    )
-                    if low_support:
-                        added_low_support = True
-                        if gt_idx < len(sample_fields) and sample_fields[gt_idx] != "./.":
-                            sample_fields[gt_idx] = "./."
-                            fields[9] = ":".join(sample_fields)
-                            modified = True
-                        updated_filter = _append_low_support_filter(fields[6])
-                        if updated_filter != fields[6]:
-                            fields[6] = updated_filter
-                            modified = True
-                    else:
-                        target_gt = haploid_genotype(
-                            fmt,
-                            sample_fields,
-                            alt_fraction=haploid_alt_fraction,
-                            ref_fraction=haploid_ref_fraction,
-                            min_informative_ad=haploid_min_informative_ad,
+                    if gt_idx < len(sample_fields) and "|" not in sample_fields[gt_idx]:
+                        ad_status, depths = _parse_ad(fmt, sample_fields)
+                        af_values = (
+                            _parse_af(fmt, sample_fields)
+                            if ad_status in ("absent", "malformed", "zero")
+                            else []
                         )
-                        if (
-                            target_gt is not None
-                            and gt_idx < len(sample_fields)
-                            and sample_fields[gt_idx] != target_gt
-                        ):
-                            sample_fields[gt_idx] = target_gt
-                            fields[9] = ":".join(sample_fields)
-                            modified = True
+                        low_support = (
+                            ad_status == "negative"
+                            or (ad_status == "present" and sum(depths) < haploid_min_informative_ad)
+                            or (ad_status in ("absent", "malformed", "zero") and not af_values)
+                        )
+                        if low_support:
+                            added_low_support = True
+                            if sample_fields[gt_idx] != "./.":
+                                sample_fields[gt_idx] = "./."
+                                fields[9] = ":".join(sample_fields)
+                                modified = True
+                            updated_filter = _append_low_support_filter(fields[6])
+                            if updated_filter != fields[6]:
+                                fields[6] = updated_filter
+                                modified = True
+                        else:
+                            target_gt = haploid_genotype(
+                                fmt,
+                                sample_fields,
+                                alt_fraction=haploid_alt_fraction,
+                                ref_fraction=haploid_ref_fraction,
+                                min_informative_ad=haploid_min_informative_ad,
+                            )
+                            if target_gt is not None and sample_fields[gt_idx] != target_gt:
+                                sample_fields[gt_idx] = target_gt
+                                fields[9] = ":".join(sample_fields)
+                                modified = True
             new_lines.append("\t".join(fields))
         if added_low_support and not has_low_support_header:
             chrom_idx = next(

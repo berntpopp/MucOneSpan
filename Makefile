@@ -97,11 +97,11 @@ docs-check:  ## Build documentation with warnings treated as errors
 
 security-check-runtime:  ## Audit shipped runtime and all extras against published Python advisories
 	uv export --locked --no-default-groups --all-extras --no-emit-project --format requirements-txt --output-file .audit-requirements.txt --quiet
-	$(UV_RUN) --group security pip-audit -r .audit-requirements.txt --no-deps --disable-pip --strict
+	$(UV_RUN) --group security pip-audit -r .audit-requirements.txt --require-hashes --disable-pip --strict
 
 security-check-full:  ## Audit full workspace and dev tools against published Python advisories (Python >=3.11)
 	uv export --locked --all-groups --all-extras --no-emit-project --format requirements-txt --output-file .audit-requirements.txt --quiet
-	$(UV_RUN) --group security pip-audit -r .audit-requirements.txt --no-deps --disable-pip --strict
+	$(UV_RUN) --group security pip-audit -r .audit-requirements.txt --require-hashes --disable-pip --strict
 
 security-check: security-check-runtime  ## Audit locked runtime (and full workspace on Python >=3.11)
 	@if $(UV_RUN) --group security python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"; then \

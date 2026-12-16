@@ -490,6 +490,7 @@ def test_low_support_header_not_duplicated_and_phased_calls_untouched(tmp_path: 
     records = [
         "contig_1\t10\t.\tC\tG\t15.0\tPASS\t.\tGT:AD:AF\t0/1:1,1:0.5",
         "contig_1\t20\t.\tA\tG\t15.0\tPASS\t.\tGT:AD:AF\t0|1:1,1:0.5",
+        "contig_1\t30\t.\tG\tA\t25.0\tPASS\t.\tGT:AD:AF\t0|1:1,10:0.9",
     ]
     lines = _haploid_rewrite_lines(tmp_path, records, extra_headers=[existing_header])
     headers = [line for line in lines if line.startswith("##FILTER=<ID=LowSupport")]
@@ -497,6 +498,7 @@ def test_low_support_header_not_duplicated_and_phased_calls_untouched(tmp_path: 
     assert headers == [existing_header]
     assert (data[0][6], data[0][9].split(":")[0]) == ("LowSupport", "./.")
     assert (data[1][6], data[1][9].split(":")[0]) == ("PASS", "0|1")
+    assert (data[2][6], data[2][9].split(":")[0]) == ("PASS", "0|1")
 
 
 def test_configurable_haploid_min_informative_ad_threshold(tmp_path: Path) -> None:
@@ -522,3 +524,22 @@ def test_malformed_ad_falls_back_to_af_and_existing_filter_is_preserved(tmp_path
     lines = _haploid_rewrite_lines(tmp_path, records)
     data = [line.split("\t") for line in lines if not line.startswith("#")]
     assert (data[0][6], data[0][9].split(":")[0]) == ("SiteWarn;LowSupport", "./.")
+
+
+def test_monoploid_absent_malformed_and_multiallelic_low_support_calls(tmp_path: Path) -> None:
+    records = [
+        "contig_1\t10\t.\tC\tG\t15.0\tPASS\t.\tGT:AD:AF\t1:1,1:0.5",
+        "contig_1\t20\t.\tA\tG\t15.0\tPASS\t.\tGT:DP\t1:10",
+        "contig_1\t30\t.\tG\tT\t15.0\tPASS\t.\tGT:AD:AF\t1/1:.:.",
+        "contig_1\t40\t.\tT\tC\t15.0\tPASS\t.\tGT:AD\t1/1:bad",
+        "contig_1\t50\t.\tC\tG,T\t15.0\tPASS\t.\tGT:AD:AF\t1/2:0,1,1:0.5,0.5",
+    ]
+    lines = _haploid_rewrite_lines(tmp_path, records)
+    data = [line.split("\t") for line in lines if not line.startswith("#")]
+    assert [(fields[6], fields[9].split(":")[0]) for fields in data] == [
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+    ]
