@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
+from muc_one_span.hybrid import stats as _stats
 from muc_one_span.hybrid.align import Columns
 from muc_one_span.hybrid.known_events import KnownEventSites
 from muc_one_span.hybrid.phase_sites import Site, features, site_counts
@@ -33,14 +34,12 @@ from muc_one_span.hybrid.stats import (
     _RUN_MINOR_MIN_RATIO,
     PooledLooRates,
     binom_rate_exceeds,
-    binom_upper_tail,
     minor_read_floor,
-    pooled_loo_bg,
 )
 from muc_one_span.settings import HybridSettings
 
-_binom_upper_tail = binom_upper_tail
-_pooled_loo_bg = pooled_loo_bg
+_binom_upper_tail = _stats.binom_upper_tail
+_pooled_loo_bg = _stats.pooled_loo_bg
 
 SLIPPAGE_MIN_VERIFY_READS = 3
 SLIPPAGE_SMALL_SHADOW_MAX = 20
@@ -52,6 +51,9 @@ SLIPPAGE_SMALL_SHIFTED_BINOM_MAX = 0.0005
 _ISOLATED_LONG_RUN_MIN_LEN = 8
 _P1_AF_MIN = 0.10
 _P1_RARE_AF_MIN = 0.08
+_P1_LONG_RUN_MIN_LEN = 7
+_P1_MIN_PEER_RUNS = 5
+_LOW_STUTTER_BG_MAX = 0.02
 _UNIT_PAD_BP = 5
 _UNIT_TAIL_EXCLUDE_BP = 10
 _UNIT_TAIL_MIN_LEN_BP = 30
@@ -175,13 +177,18 @@ def _clean_run_excess(
                 wide[1 if d > 0 else -1].append((ol, cnt))
                 continue
             is_p1 = d > 0 and d % 3 == 1
-            eff_f = max(_MIN_RUN_SITES_READS, math.ceil(_P1_AF_MIN * c_tot)) if is_p1 else floor
+            bg = rates.bg(base, rl, d, cnt, c_tot) if is_p1 else 0.0
+            ok_cls = rl >= _P1_LONG_RUN_MIN_LEN and n_cls >= _P1_MIN_PEER_RUNS
+            low_p1 = is_p1 and ok_cls and bg < _LOW_STUTTER_BG_MAX
+            af = _P1_RARE_AF_MIN if low_p1 else (_P1_AF_MIN if is_p1 else settings.het_af_min)
+            eff_f = max(_MIN_RUN_SITES_READS, math.ceil(af * c_tot)) if is_p1 else floor
             low_n = cnt < eff_f or (n_cls < 2 and rl > _ISOLATED_LONG_RUN_MIN_LEN and d < 0)
             if (wide_only and not is_p1 and not is_mod) or low_n:
                 continue
-            bg = rates.bg(base, rl, d, cnt, c_tot)
-            af = _P1_AF_MIN if is_p1 else settings.het_af_min
-            ok = binom_rate_exceeds(cnt, c_tot, bg, _RUN_MINOR_MIN_RATIO, af, bonf)
+            if not is_p1:
+                bg = rates.bg(base, rl, d, cnt, c_tot)
+            bonf_p = SLIPPAGE_RUN_MINOR_ALPHA / n_cls if binom_cutoff is None and low_p1 else bonf
+            ok = binom_rate_exceeds(cnt, c_tot, bg, _RUN_MINOR_MIN_RATIO, af, bonf_p)
             if not ok and is_p1 and n_cls >= 2 and strands and len(strands) == len(clean) >= 30:
                 if st_loo is None:
                     st_loo = {
@@ -192,14 +199,14 @@ def _clean_run_excess(
                         )
                         for st in ("+", "-")
                     }
-                st_b, min_r = (SLIPPAGE_RUN_MINOR_ALPHA / 2) / n_cls, settings.phase_min_minor_reads
+                st_b = (SLIPPAGE_RUN_MINOR_ALPHA / 2) / n_cls
+                f_min, f_def = _MIN_RUN_SITES_READS, settings.phase_min_minor_reads
+                min_r = f_min if rl >= _P1_LONG_RUN_MIN_LEN else f_def
                 for sr, sp in st_loo.values():
                     if site in sp and (t_s := sp[site][2]) >= 15:
                         c_s = sp[site][3].get(ol, 0)
-                        req_s, bg_s = (
-                            max(min_r, math.ceil(_P1_AF_MIN * t_s)),
-                            sr.bg(base, rl, d, c_s, t_s),
-                        )
+                        req_s = max(min_r, math.ceil(_P1_AF_MIN * t_s))
+                        bg_s = sr.bg(base, rl, d, c_s, t_s)
                         if c_s >= req_s and binom_rate_exceeds(
                             c_s, t_s, bg_s, _RUN_MINOR_MIN_RATIO, _P1_AF_MIN, st_b
                         ):
@@ -322,7 +329,7 @@ def _shifted_band_frameshift_hit(ctx: _BandCtx) -> bool:
                 ui = unit_idx(ctx.bounds, pos)
                 at_tail = pos <= ctx.bounds[ui] + 1 or pos >= ctx.bounds[ui + 1] - 2
                 stut = at_tail and top_v.strip("C") == "" and d <= 3 and tail_bg > 0.0
-                if not (stut and binom_upper_tail(len(idxs), tot, tail_bg) > bonf_t):
+                if not (stut and _binom_upper_tail(len(idxs), tot, tail_bg) > bonf_t):
                     return True
         elif k == "col" and pos in del_cols:
             idxs = [i for i, rw in enumerate(ctx.feats) if rw.get(("col", pos)) == "-"]
@@ -459,7 +466,8 @@ def _scan_normal_col_ins(ctx: _BandCtx) -> tuple[int, int, bool]:
         sg = sorted(p1_gaps)
         for idx_g, p1 in enumerate(sg):
             req_s = max(
-                _MIN_RUN_SITES_READS, math.ceil(_P1_AF_MIN * sum(ctx.counts[("col", p1)].values()))
+                _MIN_RUN_SITES_READS,
+                math.ceil(_P1_RARE_AF_MIN * sum(ctx.counts[("col", p1)].values())),
             )
             for p2 in sg[idx_g + 1 :]:
                 ok_g = p2 - p1 <= 5 and len(sh := sorted(p1_gaps[p1] & p1_gaps[p2])) >= req_s
