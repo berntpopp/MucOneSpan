@@ -16,11 +16,13 @@ from __future__ import annotations
 import json
 import random
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from muc_one_span.config import RepeatDictionary
+from muc_one_span.hybrid import allele_fields
+from muc_one_span.hybrid.align import Columns
 from muc_one_span.hybrid.allele_fields import (
     PLOIDY,
     RESOLVED,
@@ -57,11 +59,12 @@ from muc_one_span.hybrid.polish import (
     consensus_concordance,
     draft_consensus,
     polish,
-    polish_with_concordance,
+    polish_with_projections,
 )
+from muc_one_span.hybrid.polish import sample_reads as _cap
 from muc_one_span.hybrid.reads_io import extra_versions, read_input
 from muc_one_span.hybrid.single_event import SINGLE_EVENT, split_single_event
-from muc_one_span.hybrid.slippage import recognise_slippage
+from muc_one_span.hybrid.slippage import recognise_slippage, verify_slippage_with_parents
 from muc_one_span.hybrid.spans import Anchors, SpanRead, categorize_reads
 from muc_one_span.run_status import InsufficientEvidenceError
 from muc_one_span.settings import HybridSettings, RuntimeSettings
@@ -75,7 +78,6 @@ __all__ = [
     "read_input",
     "reconstruct_alleles",
 ]
-T = TypeVar("T")
 # Split bases of an unsplit equal-length peak held back by a safety tier.
 RUN_SITE_BASIS = "unconfirmed_run_site"
 BIASED_SITE_BASIS = "unconfirmed_strand_biased_site"
@@ -95,6 +97,7 @@ class HybridResult:
     # Allele -> names of the reads the engine assigned to it: its spanning members
     # and the partial reads assigned by edit-distance competition (IGV display).
     read_names: dict[str, list[str]] = field(default_factory=dict)
+    projections: dict[str, dict[str, Columns]] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -104,6 +107,7 @@ class _Group:
     members: list[SpanRead]
     basis: str
     draft: str
+    peak_idx: int = 0
 
 
 @dataclass
@@ -125,11 +129,6 @@ class _Phased:
     dropped: list[dict[str, Any]] = field(default_factory=list)
     quality_split: list[dict[str, Any]] = field(default_factory=list)
     excluded: list[dict[str, Any]] = field(default_factory=list)
-
-
-def _cap(items: list[T], limit: int, rng: random.Random) -> list[T]:
-    """At most ``limit`` items, sampled with the seeded RNG (input order is arbitrary)."""
-    return items if len(items) <= limit else rng.sample(items, limit)
 
 
 def _draft(members: list[SpanRead], h: HybridSettings, rng: random.Random, be: PoaBackend) -> str:
@@ -238,6 +237,8 @@ def _groups(
     backend: PoaBackend,
     unit_bp: int,
     insertions: KnownEventSites,
+    *,
+    threads: int = 1,
 ) -> _Phased:
     """Split each length peak by linked sites (or its single event).
 
@@ -264,7 +265,7 @@ def _groups(
     """
     out = _Phased()
     two_peaks = len(model.peaks) == PLOIDY
-    for peak in model.peaks:
+    for peak_idx, peak in enumerate(model.peaks):
         draft = _draft(peak.members, h, rng, backend)
         split = split_by_linked_sites(
             draft,
@@ -275,6 +276,7 @@ def _groups(
             single_event_quality=not two_peaks and h.phase_quality_single_event,
             insertions=insertions,
             single_peak_tiers=not two_peaks,
+            threads=threads,
         )
         sub: list[_Group] | None = None
         if len(model.peaks) < PLOIDY:
@@ -296,11 +298,23 @@ def _groups(
         if sub is None and len(split.groups) == 1:
             by_length = two_peaks and split.basis in ("none", RUN_MINOR_BASIS)
             out.groups.append(
-                _Group(split.groups[0], "length" if by_length else split.basis, draft)
+                _Group(
+                    split.groups[0],
+                    "length" if by_length else split.basis,
+                    draft,
+                    peak_idx=peak_idx,
+                )
             )
             continue
         if sub is None:
-            sub = [_Group(g, split.basis, _draft(g, h, rng, backend)) for g in split.groups if g]
+            sub = [
+                _Group(g, split.basis, _draft(g, h, rng, backend), peak_idx=peak_idx)
+                for g in split.groups
+                if g
+            ]
+        else:
+            for g in sub:
+                g.peak_idx = peak_idx
         out.leftover.extend(_reassign(split.unassigned, sub, h))
         for g in sub:
             g.members.sort(key=lambda m: (m.name, m.seq, m.strand))
@@ -354,56 +368,47 @@ def reconstruct_alleles(
     input_path: Path, output_dir: Path, rd: RepeatDictionary, settings: RuntimeSettings
 ) -> HybridResult:
     """Reconstruct up to two allele sequences with explicit evidence and uncertainty."""
-    h = settings.hybrid
+    h, assay, threads = settings.hybrid, settings.run.assay, settings.run.threads
     rng = random.Random(h.seed)
     backend = get_backend(h.poa_backend)
     anchors = Anchors.from_dictionary(rd, h, settings.reference_layout)
     unit_bp = anchors.unit_bp
-    cats = categorize_reads(read_input(input_path), anchors, h)
+    cats = categorize_reads(read_input(input_path), anchors, h, assay=assay, threads=threads)
     cats.spanning.sort(key=lambda sp: (sp.name, sp.seq, sp.strand))
     cats.left_anchored.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
     cats.right_anchored.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
     cats.internal_or_offtarget.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
-    model = fit_length_model(cats.spanning, h, anchors)
+    fit_h = (
+        replace(
+            h, dimer_recognition=False, slippage_recognition=False, smear_test_inter_allele=False
+        )
+        if assay == "genomic"
+        else h
+    )
+    model = fit_length_model(cats.spanning, fit_h, anchors)
     if not model.peaks:
         raise InsufficientEvidenceError("hybrid: no allele length peak passed the thresholds")
-    slippage_spans = (
-        [s for s in cats.spanning if id(s) not in {id(d) for d in model.dimer_products}]
-        if model.dimer_products
-        else cats.spanning
-    )
-    recognise_slippage(model, slippage_spans, h, unit_bp, repeat_dict=rd, backend=backend)
+    slippage_spans: list[SpanRead] = []
+    if assay == "amplicon":
+        slippage_spans = (
+            [s for s in cats.spanning if id(s) not in {id(d) for d in model.dimer_products}]
+            if model.dimer_products
+            else cats.spanning
+        )
+        recognise_slippage(model, slippage_spans, h, unit_bp, repeat_dict=rd, backend=backend)
     known = known_event_sites(rd, h)
     warn_blind_templates(known, h)
-    phased = _groups(model, h, rng, backend, unit_bp, known)
+    phased = _groups(model, h, rng, backend, unit_bp, known, threads=threads)
     groups, split_bases, phase_leftover = phased.groups, phased.split_bases, phased.leftover
     located, quality_dropped = phased.located, phased.dropped
     unresolved = [site for basis in UNCONFIRMED_SPLIT_STATUS for site in located.get(basis, [])]
-    n_unassigned = len(model.unassigned) + len(phase_leftover)
-    unassigned_fraction = n_unassigned / model.total
-    selection = selection_status(model, split_bases, len(groups), unassigned_fraction, h)
-    detail = selection_detail(
-        model, len(groups), n_unassigned, unassigned_fraction, unresolved_sites=unresolved
-    )
-    if phased.quality_split:
-        # Task 15k: the split may turn INCONCLUSIVE into PATHOGENIC, never NEGATIVE.
-        selection = SINGLE_SITE if selection == RESOLVED else selection
-        detail += quality_split_detail(phased.quality_split)
     ranked = sorted(
         groups,
-        key=lambda g: (
-            -len(g.members),
-            statistics.median(m.length for m in g.members),
-            g.draft,
-        ),
+        key=lambda g: (-len(g.members), statistics.median(m.length for m in g.members), g.draft),
     )
     kept, dropped = ranked[:PLOIDY], ranked[PLOIDY:]
     kept.sort(
-        key=lambda g: (
-            statistics.median(m.length for m in g.members),
-            -len(g.members),
-            g.draft,
-        )
+        key=lambda g: (statistics.median(m.length for m in g.members), -len(g.members), g.draft)
     )  # allele_1 shorter
     names = [f"allele_{i + 1}" for i in range(len(kept))]
     refs = hybrid_references(
@@ -416,12 +421,9 @@ def reconstruct_alleles(
         h,
         partial_names,
     )
-    alleles: dict[str, Any] = {}
-    paths: dict[str, Path] = {}
-    read_names: dict[str, list[str]] = {}
-    members: dict[str, list[tuple[str, str]]] = {}
+    polished: dict[str, tuple[str, dict[str, Any], float, list[dict[str, Any]]]] = {}
     seqs: dict[str, str] = {}
-    fixed = settings.reference_layout.fixed_repeat_count
+    projections: dict[str, dict[str, Columns]] = {}
     for name, group in zip(names, kept, strict=True):
         partial = [
             trim_to_draft(r, refs[name], h.assign_flank_bp, len(group.draft))
@@ -432,10 +434,9 @@ def reconstruct_alleles(
         full_strands = [m.strand for m in polish_members]
         partial_reads = [p for p in partial if len(p) >= h.polish_partial_min_units * unit_bp]
         # Real hybrid read-support evidence: reuses the exact reads that built/polished
-        # ``cons`` (no extra rng.sample draws, which would disturb downstream
-        # determinism) rather than the ladder's dictionary-fit classify.py confidence.
+        # ``cons`` (no extra rng.sample draws).
         if polish is _DEFAULT_POLISH:
-            cons, info, concordance = polish_with_concordance(
+            cons, info, concordance, allele_proj = polish_with_projections(
                 group.draft,
                 full_reads,
                 partial_reads,
@@ -444,6 +445,7 @@ def reconstruct_alleles(
                 insertion_majority_frac=h.polish_insertion_majority_frac,
                 hp_min_run=h.hp_vote_min_run,
                 full_strands=full_strands,
+                threads=threads,
             )
         else:
             cons, info = polish(
@@ -456,9 +458,59 @@ def reconstruct_alleles(
                 hp_min_run=h.hp_vote_min_run,
                 full_strands=full_strands,
             )
-            concordance = consensus_concordance(cons, full_reads, partial_reads)
+            concordance = consensus_concordance(cons, full_reads, partial_reads, threads=threads)
+            allele_proj = {}
         qc_reads = [m.seq for m in _cap(group.members, h.qc_residual_max_reads, rng)]
-        residual = residual_sites(cons, qc_reads, h.qc_residual_af, min_run=h.qc_residual_min_run)
+        residual = residual_sites(
+            cons,
+            qc_reads,
+            h.qc_residual_af,
+            min_run=h.qc_residual_min_run,
+            precomputed=allele_proj,
+            threads=threads,
+        )
+        polished[name] = (cons, info, round(concordance, FRACTION_DECIMALS), residual)
+        seqs[name] = cons
+        projections[name] = allele_proj
+    if assay == "amplicon":
+        parents: dict[int, list[str]] = {}
+        for name, group in zip(names, kept, strict=True):
+            parents.setdefault(group.peak_idx, []).append(seqs[name])
+        slip_call = verify_slippage_with_parents(
+            model, slippage_spans, parents, h, unit_bp, repeat_dict=rd, backend=backend
+        )
+        if slip_call.reads:
+            claimed = {id(sp) for sp in slip_call.reads}
+            for group in kept:
+                rem = [m for m in group.members if id(m) not in claimed]
+                if rem:
+                    group.members = rem
+    n_unassigned = len(model.unassigned) + len(phase_leftover)
+    unassigned_fraction = n_unassigned / model.total
+    selection = selection_status(model, split_bases, len(groups), unassigned_fraction, h)
+    detail = selection_detail(
+        model, len(groups), n_unassigned, unassigned_fraction, unresolved_sites=unresolved
+    )
+    if phased.quality_split:
+        # Task 15k: the split may turn INCONCLUSIVE into PATHOGENIC, never NEGATIVE.
+        selection = SINGLE_SITE if selection == RESOLVED else selection
+        detail += quality_split_detail(phased.quality_split)
+    if SINGLE_EVENT in split_bases and len(set(seqs.values())) < len(seqs):
+        # A single-event split whose polished alleles are identical did not separate
+        # the haplotypes: keep the negative call blocked, as for an unsplit site.
+        selection = SINGLE_SITE
+        detail += (
+            " The single-event split gave identical allele sequences. Unresolved: "
+            f"{'; '.join(located[SINGLE_EVENT])}."
+        )
+    alleles: dict[str, Any] = {}
+    paths: dict[str, Path] = {}
+    read_names: dict[str, list[str]] = {}
+    members: dict[str, list[tuple[str, str]]] = {}
+    fixed = settings.reference_layout.fixed_repeat_count
+    primer_guard = h.amplicon_primer_guard_bp if assay == "amplicon" else 0
+    for name, group in zip(names, kept, strict=True):
+        cons, info, concordance, residual = polished[name]
         alleles[name] = allele_info(
             name,
             cons,
@@ -470,23 +522,15 @@ def reconstruct_alleles(
             unit_bp,
             fixed,
             h,
-            concordance=round(concordance, FRACTION_DECIMALS),
+            concordance=concordance,
         )
         alleles[name]["polish"] = info
+        alleles[name]["rs4072037"] = allele_fields.extract_rs4072037_info(
+            group.members, rd, assay=assay, primer_guard_bp=primer_guard
+        )
         members[name] = [(m.seq, m.strand) for m in group.members]
         read_names[name] = [m.name for m in group.members] + partial_names.get(name, [])
         paths[name] = _write_allele(output_dir, name, cons, len(group.members))
-        seqs[name] = cons
-    if SINGLE_EVENT in split_bases and len(set(seqs.values())) < len(seqs):
-        # A single-event split whose polished alleles are identical did not separate
-        # the haplotypes: keep the negative call blocked, as for an unsplit site.
-        selection = SINGLE_SITE
-        detail += (
-            " The single-event split gave identical allele sequences. Unresolved: "
-            f"{'; '.join(located[SINGLE_EVENT])}."
-        )
-        for n in names:
-            alleles[n].update(selection_status=selection, selection_detail=detail)
     residual_any = any(alleles[n]["residual_sites"] for n in names)
     if len(kept) == 1:
         alleles.update(single_group_fields(alleles["allele_1"], selection, residual_any))
@@ -500,12 +544,13 @@ def reconstruct_alleles(
     alleles["observed_length_candidates"] = [round(p.center_bp / unit_bp) for p in model.peaks]
     # Keep the historical key order (multiplicity last).
     alleles["allele_multiplicity_status"] = alleles.pop("allele_multiplicity_status")
-    block = {
+    block: dict[str, Any] = {
         "engine": "hybrid",
-        "assay": settings.run.assay,
+        "assay": assay,
         "poa_backend": backend.name,
         "unit_bp": unit_bp,
         "read_categories": cats.counts(),
+        "reservoir_downsampled": cats.reservoir_downsampled,
         "rejected_peaks": model.rejected,
         "short_product_fraction": round(model.short_product_fraction, FRACTION_DECIMALS),
         "dimer_product_reads": len(model.dimer_products),
@@ -531,11 +576,21 @@ def reconstruct_alleles(
             for g in dropped
         ],
     }
+    if assay == "genomic" and len(names) == 2:
+        n1 = alleles[names[0]]["spanning_reads"] + alleles[names[0]]["assigned_reads"]
+        n2 = alleles[names[1]]["spanning_reads"] + alleles[names[1]]["assigned_reads"]
+        if min(n1, n2) > 0 and (skew := max(n1, n2) / min(n1, n2)) > h.genomic_skew_ratio_threshold:
+            block["genomic_stoichiometry_skew"] = {
+                "ratio": round(skew, 2),
+                "threshold": h.genomic_skew_ratio_threshold,
+                "allele_reads": [n1, n2],
+                "warning": True,
+            }
     (output_dir / "hybrid_reads.json").write_text(json.dumps(block, indent=2) + "\n")
     (output_dir / "hybrid_references.fa").write_text(
         "".join(f">hybrid_{k}\n{v}\n" for k, v in refs.items())
     )
-    return HybridResult(alleles, paths, block, members, read_names)
+    return HybridResult(alleles, paths, block, members, read_names, projections)
 
 
 def annotate_read_support(
@@ -546,13 +601,25 @@ def annotate_read_support(
     rd: RepeatDictionary,
     members: dict[str, list[tuple[str, str]]],
     settings: HybridSettings,
+    projections: dict[str, dict[str, Columns]] | None = None,
+    threads: int = 1,
 ) -> dict[str, Any]:
     """Attach read-level support; VCF support does not apply to a read consensus.
 
     ``members`` holds, per allele, the spanning reads assigned to that allele, already
     oriented to its consensus (the VNTR forward strand), with their original strand.
     """
-    support = event_read_support(sequence, result, members.get(allele_key, []), rd, settings)
+    allele_proj = projections.pop(allele_key, None) if projections is not None else None
+    support = event_read_support(
+        sequence,
+        result,
+        members.get(allele_key, []),
+        rd,
+        settings,
+        precomputed=allele_proj,
+        threads=threads,
+    )
+    del allele_proj
     for idx, mutation in enumerate(result.get("mutations_detected", [])):
         read_support = support.get(idx) or {"kind": "none", "status": "not_localized"}
         mutation["read_support"] = read_support

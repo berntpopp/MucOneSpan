@@ -22,8 +22,11 @@ from typing import Any
 from muc_one_span.clinical_gates import (
     LOW_DEPTH_STATUSES,
     allele_gate_reasons,
+    compound_frameshift_reasons,
     depth_assessed,
     depth_gate_failure,
+    genomic_stoichiometry_warnings,
+    inherit_allele_muc1_fs,
     is_benign_in_frame,
     mutation_blockers,
 )
@@ -39,6 +42,7 @@ from muc_one_span.report_assets import (
 )
 from muc_one_span.settings import ClinicalDecisionSettings
 from muc_one_span.stage_concordance import stage_concordance_caveats, stage_concordance_reasons
+from muc_one_span.subclonal_qc import extract_subclonal_qc, subclonal_qc_reasons
 from muc_one_span.version import __version__
 
 
@@ -156,22 +160,7 @@ def compute_clinical_decision(
                 continue
             mut_copy = dict(mut)
             mut_copy["allele"] = allele_key
-            # Defense-in-depth: inherit allele-level Exon-2 MUC1-fs flags onto frameshift records
-            # when absent on the mutation dict so truncated / non-MUC1-fs alleles never call PATHOGENIC.
-            if allele_muc1_fs is not None and mut_copy.get("frameshift") is True:
-                if (
-                    "premature_stop_before_canonical_ptc" not in mut_copy
-                    and allele_muc1_fs.get("premature_stop_before_canonical_ptc") is True
-                ):
-                    mut_copy["premature_stop_before_canonical_ptc"] = True
-                if "reading_frame_shift" not in mut_copy and isinstance(
-                    allele_muc1_fs.get("reading_frame_shift"), str
-                ):
-                    mut_copy["reading_frame_shift"] = allele_muc1_fs["reading_frame_shift"]
-                if "produces_muc1_fs" not in mut_copy and isinstance(
-                    allele_muc1_fs.get("produces_muc1_fs"), bool
-                ):
-                    mut_copy["produces_muc1_fs"] = allele_muc1_fs["produces_muc1_fs"]
+            inherit_allele_muc1_fs(mut_copy, allele_muc1_fs)
             depth_blockers: list[str] = []
             carrier_depth = depth_gate_failure(carrier, assessed=assessed)
             if carrier_depth in LOW_DEPTH_STATUSES:
@@ -240,8 +229,15 @@ def compute_clinical_decision(
         )
         for m in benign_mutations
     ]
+    muc1_fs_summary = summary.get("muc1_fs_summary")
+    if not isinstance(muc1_fs_summary, dict):
+        muc1_fs_summary = summarize_summary_muc1_fs(summary)
+    compound_reasons = compound_frameshift_reasons(summary, muc1_fs_summary)
+    skew_warnings = genomic_stoichiometry_warnings(summary)
+    subclonal_qc = extract_subclonal_qc(summary)
+    subclonal_reasons = subclonal_qc_reasons(subclonal_qc)
 
-    if pathogenic_mutations:
+    if pathogenic_mutations and not compound_reasons and not subclonal_reasons:
         state = "PATHOGENIC"
         title = "Pathogenic Variant Detected (ADTKD-MUC1)"
         badge_label = "PATHOGENIC"
@@ -275,6 +271,7 @@ def compute_clinical_decision(
             f"Quality caveat: {reason}" for reason in selection_reasons + reconstruction_reasons
         )
         details.extend(stage_caveats)
+        details.extend(skew_warnings)
         summary_text = (
             "A pathogenic frameshift variant was identified in the MUC1 VNTR region. "
             "This finding is consistent with autosomal dominant tubulointerstitial "
@@ -291,6 +288,8 @@ def compute_clinical_decision(
         or bool(uncertain_mutations)
         or bool(reconstruction_reasons)
         or bool(selection_reasons)
+        or bool(compound_reasons)
+        or bool(subclonal_reasons)
     ):
         state = "INCONCLUSIVE"
         title = "Inconclusive / Quality Warning"
@@ -309,6 +308,14 @@ def compute_clinical_decision(
             reasons.append(
                 f"High number of ambiguous consensus bases ({ambiguous_bases}) detected."
             )
+        for m in pathogenic_mutations:
+            m_name = m.get("name") or m.get("mutation_name", "Unknown variant")
+            rep_idx = m.get("repeat_index", "N/A")
+            allele_name = str(m.get("allele", "allele")).replace("_", " ").title()
+            reasons.append(
+                f"{allele_name}: Observed variant ({m_name} at repeat {rep_idx}) "
+                "withheld from PATHOGENIC by fail-closed clinical review gate."
+            )
         for m in uncertain_mutations:
             m_name = m.get("name") or m.get("mutation_name", "Unknown variant")
             rep_idx = m.get("repeat_index", "N/A")
@@ -318,6 +325,8 @@ def compute_clinical_decision(
                 f"{allele_name}: Observed sequence variant ({m_name} at repeat {rep_idx}) "
                 f"is inconclusive ({blocker_text or 'in-frame or ambiguous localization/support'})."
             )
+        reasons.extend(compound_reasons)
+        reasons.extend(subclonal_reasons)
         if reconstruction_reasons:
             reasons.extend(reconstruction_reasons)
         reasons.extend(selection_reasons)
@@ -325,6 +334,7 @@ def compute_clinical_decision(
             reasons.append("Quality control metrics did not meet validation standards.")
         reasons.extend(benign_notes)
         reasons.extend(stage_caveats)
+        reasons.extend(skew_warnings)
         summary_text = (
             "The test result is inconclusive due to execution, quality or coverage limitations. "
             "No definitive clinical call can be rendered."
@@ -349,6 +359,7 @@ def compute_clinical_decision(
             f"Allele 2: {a2.get('length', 'N/A')} repeats ({a2.get('canonical_repeats', 'N/A')} canonical units) - {a2.get('reads', 0)} reads",
             *benign_notes,
             *stage_caveats,
+            *skew_warnings,
         ]
         recommendations = (
             "A negative result significantly reduces the likelihood of ADTKD-MUC1 caused by "
@@ -364,22 +375,23 @@ def compute_clinical_decision(
         or bool(alleles.get("homozygous"))
         or (bool(a1) and not bool(a2))
     )
-    if is_single_length and not pathogenic_mutations:
+    if is_single_length and state != "PATHOGENIC":
         multiplicity_caveat = (
             "Single allele length observed; second allele not established. "
             "Preferential PCR amplification or allelic drop-out cannot be excluded; "
             "apparent homozygosity should be interpreted with clinical caution."
         )
-    elif is_single_length and pathogenic_mutations:
+    elif is_single_length and state == "PATHOGENIC":
         multiplicity_caveat = (
             "Single allele length observed with pathogenic mutation; second allele not established. "
             "A second unamplified or co-migrating wild-type or mutated allele cannot be excluded."
         )
 
-    muc1_fs_summary = summary.get("muc1_fs_summary")
-    if not isinstance(muc1_fs_summary, dict):
-        muc1_fs_summary = summarize_summary_muc1_fs(summary)
-
+    rs4072037 = {
+        k: dict(v["rs4072037"])
+        for k, v in (("allele_1", a1), ("allele_2", a2))
+        if isinstance(v.get("rs4072037"), dict)
+    }
     return {
         "execution": execution,
         "state": state,
@@ -393,6 +405,9 @@ def compute_clinical_decision(
         "multiplicity_caveat": multiplicity_caveat,
         "benign_mutations": benign_mutations,
         "muc1_fs_summary": muc1_fs_summary,
+        "subclonal_qc": subclonal_qc,
+        "warnings": skew_warnings,
+        **({"rs4072037": rs4072037} if rs4072037 else {}),
         "thresholds": {
             "max_ambiguous_bases": decision_settings.max_ambiguous_bases,
             "legacy_min_total_reads": decision_settings.legacy_min_total_reads,
@@ -550,6 +565,8 @@ def generate_report(
         clinical_decision=decision,
         multiplicity_caveat=decision.get("multiplicity_caveat"),
         muc1_fs_summary=decision.get("muc1_fs_summary"),
+        subclonal_qc=decision.get("subclonal_qc"),
+        rs4072037=decision.get("rs4072037"),
         detailed_repeats=detailed_repeats,
         tool_versions=versions,
         pipeline_version=summary.get("pipeline_version", __version__),

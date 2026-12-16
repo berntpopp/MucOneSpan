@@ -100,6 +100,7 @@ def finish_run(
     (out / "repeats.txt").write_text("\n".join(f"{k}: {v}" for k, v in structures.items()) + "\n")
 
     from muc_one_span.muc1_fs import summarize_summary_muc1_fs
+    from muc_one_span.subclonal_qc import extract_subclonal_qc
 
     # Summary
     summary: dict[str, Any] = {
@@ -128,6 +129,9 @@ def finish_run(
     muc1_fs_summary = summarize_summary_muc1_fs(summary)
     if muc1_fs_summary is not None:
         summary["muc1_fs_summary"] = muc1_fs_summary
+    subclonal_qc = extract_subclonal_qc(summary)
+    if subclonal_qc is not None:
+        summary["subclonal_qc"] = subclonal_qc
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
     effective_igv = settings.run.report_igv
