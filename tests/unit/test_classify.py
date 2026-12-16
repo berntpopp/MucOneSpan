@@ -6,7 +6,6 @@ from __future__ import annotations
 import pytest
 
 from muc_one_span.classify import (
-    _apply_bidirectional_fallback,
     _compute_classification_summary,
     _forward_classify,
     _qual_to_confidence,
@@ -549,29 +548,6 @@ class TestForwardClassify:
         assert all(r["match"] == "exact" for r in repeats)
         assert len(mutations) == 0
         assert cumulative_offset == 0
-
-
-class TestApplyBidirectionalFallback:
-    """Tests for the _apply_bidirectional_fallback helper."""
-
-    def test_no_fallback_when_fully_consumed(self, repeat_dict):
-        """When forward_pos >= len(sequence) - unit_length//2, no extra repeats added."""
-        x_seq = repeat_dict.repeats["X"]
-        unit_length = repeat_dict.repeat_length_bp
-        sequence = x_seq * 3
-
-        # Simulate a forward pass that consumed the entire sequence.
-        repeats, mutations, labels, forward_pos, _ = _forward_classify(
-            sequence, repeat_dict, unit_length, max_indel_probe=30
-        )
-        initial_count = len(repeats)
-
-        # forward_pos should already be at or past the threshold
-        result_repeats, _result_mutations, _result_labels = _apply_bidirectional_fallback(
-            sequence, repeat_dict, repeats, mutations, labels, forward_pos
-        )
-        # No additional repeats should have been appended
-        assert len(result_repeats) == initial_count
 
 
 class TestComputeClassificationSummary:

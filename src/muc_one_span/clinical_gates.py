@@ -64,11 +64,47 @@ _GENOTYPE_REASONS = {
 }
 
 
+def is_benign_in_frame(mutation: dict[str, Any]) -> bool:
+    """Return True only for a confirmed, resolved, supported benign in-frame event.
+
+    Confirmed exact-template benign in-frame dictionary events (e.g.
+    ``insCCC_benign``) never trigger ``PATHOGENIC`` and do not force
+    ``INCONCLUSIVE``. Unresolved, novel, unsupported, or ambiguous in-frame
+    indels (such as HG002's 18-bp insertion without a dictionary template)
+    return False and stay ``INCONCLUSIVE``.
+    """
+    return (
+        mutation.get("mutation_type") == "benign_inframe"
+        and mutation.get("template_match") is True
+        and bool(mutation.get("mutation_name"))
+        and mutation.get("frameshift") is False
+        and mutation.get("produces_muc1_fs") is not True
+        and mutation.get("reading_frame_shift", "in_frame") == "in_frame"
+        and mutation.get("localization_status") != "ambiguous"
+        and mutation_supported(mutation)
+    )
+
+
 def mutation_blockers(mutation: dict[str, Any]) -> list[str]:
     """List every reason an observed mutation cannot support a PATHOGENIC banner."""
     blockers: list[str] = []
-    if mutation.get("frameshift") is not True:
+    is_frameshift = mutation.get("frameshift") is True
+    if not is_frameshift:
         blockers.append("frameshift not established")
+    if mutation.get("mutation_type") == "benign_inframe":
+        blockers.append("benign in-frame variant (does not produce MUC1-fs)")
+    elif mutation.get("reading_frame_shift") == "+2_mod3":
+        blockers.append("non-canonical frameshift (+2/-1 mod 3; does not produce MUC1-fs)")
+    elif mutation.get("premature_stop_before_canonical_ptc") is True:
+        blockers.append(
+            "premature stop codon before canonical Exon-2 PTC (does not produce MUC1-fs)"
+        )
+    elif (
+        is_frameshift
+        and "produces_muc1_fs" in mutation
+        and mutation.get("produces_muc1_fs") is not True
+    ):
+        blockers.append("does not produce canonical Exon-2 MUC1-fs protein")
     if mutation.get("template_match") is not True or not mutation.get("mutation_name"):
         blockers.append("event identity not established (no exact dictionary template)")
     if mutation.get("localization_status") == "ambiguous":

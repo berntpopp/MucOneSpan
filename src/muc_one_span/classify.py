@@ -36,6 +36,7 @@ from muc_one_span.classify_types import (
     SequenceClassification as SequenceClassification,
 )
 from muc_one_span.config import RepeatDictionary
+from muc_one_span.muc1_fs import analyze_classified_allele, reading_frame_shift_label
 from muc_one_span.repeat_alignment import (
     _compute_net_indel as _compute_net_indel,
 )
@@ -45,7 +46,10 @@ from muc_one_span.repeat_alignment import (
 from muc_one_span.repeat_alignment import (
     edit_distance as edit_distance,
 )
-from muc_one_span.settings import DEFAULT_SETTINGS, ClassificationSettings, ConfidenceSettings
+from muc_one_span.settings import DEFAULT_SETTINGS, ClassificationSettings
+from muc_one_span.variant_support import (
+    validate_mutations_against_vcf as validate_mutations_against_vcf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,7 @@ def classify_repeat(
     if has_indels:
         result["classification"] = "mutation"
         result["frameshift"] = is_frameshift
+        result["reading_frame_shift"] = reading_frame_shift_label(net_indel_bases)
     else:
         result["classification"] = (
             "novel_repeat" if best_dist > effective.novel_repeat_edit_distance else "variant"
@@ -384,28 +389,37 @@ def _forward_classify(
             labels.append(result["type"])
             # Track template-matched mutations in mutations_detected
             if result.get("mutation_name"):
+                mname = result["mutation_name"]
+                parent_id = result.get("parent_repeat", result["type"])
+                net_indel = best_window_size - len(repeat_dict.repeats[result["parent_repeat"]])
+                mut_def = repeat_dict.mutations.get(mname, {})
                 mutations.append(
                     {
                         "repeat_index": repeat_index,
-                        "closest_type": result.get("parent_repeat", result["type"]),
-                        "mutation_name": result["mutation_name"],
+                        "closest_type": parent_id,
+                        "mutation_name": mname,
+                        "mutation_type": str(mut_def.get("type", "real")),
                         "template_match": True,
-                        "frameshift": (
-                            best_window_size - len(repeat_dict.repeats[result["parent_repeat"]])
-                        )
-                        % 3
-                        != 0,
+                        "frameshift": net_indel % 3 != 0,
+                        "net_indel_bases": net_indel,
+                        "reading_frame_shift": reading_frame_shift_label(net_indel),
                     }
                 )
         elif result.get("classification") == "mutation":
             # Use MucOneUp nomenclature: "Xm" = repeat X with mutation
             labels.append(f"{result['closest_match']}m")
+            net_indel = int(result.get("net_indel_bases", best_window_size - unit_length))
             mutations.append(
                 {
                     "repeat_index": repeat_index,
                     "closest_type": result["closest_match"],
+                    "mutation_type": "novel",
                     "differences": result["differences"],
                     "frameshift": result.get("frameshift", False),
+                    "net_indel_bases": net_indel,
+                    "reading_frame_shift": result.get(
+                        "reading_frame_shift", reading_frame_shift_label(net_indel)
+                    ),
                 }
             )
         else:
@@ -416,35 +430,6 @@ def _forward_classify(
         pos += max(advance, 1)  # always advance at least 1 to avoid infinite loop
 
     return repeats, mutations, labels, pos, cumulative_offset
-
-
-def _apply_bidirectional_fallback(
-    sequence: str,
-    repeat_dict: RepeatDictionary,
-    repeats: list[dict],
-    mutations: list[dict],
-    labels: list[str],
-    forward_pos: int,
-) -> tuple[list[dict], list[dict], list[str]]:
-    """Apply bidirectional fallback when the forward pass left unconsumed sequence.
-
-    If the forward pass stopped with significant unconsumed sequence,
-    classify from the 3' end backward and bridge the gap.
-
-    Args:
-        sequence: Full consensus sequence.
-        repeat_dict: The loaded repeat dictionary.
-        repeats: Repeat classifications accumulated by the forward pass (mutated in place).
-        mutations: Mutations accumulated by the forward pass (mutated in place).
-        labels: Labels accumulated by the forward pass (mutated in place).
-        forward_pos: Position where the forward pass stopped.
-
-    Returns:
-        Tuple of (repeats, mutations, labels) with fallback results appended.
-    """
-    # Kept as a compatibility import. An unknown gap cannot safely be treated as
-    # one mutated repeat or assigned a biological repeat count.
-    return repeats, mutations, labels
 
 
 def classify_sequence(
@@ -524,10 +509,26 @@ def classify_sequence(
         repeat["localization_status"] = (
             "ambiguous" if repeat["index"] >= uncertain_index else "resolved"
         )
+    fs_result = analyze_classified_allele(
+        sequence,
+        {"repeats": repeats, "mutations_detected": mutations},
+        repeat_dict,
+    )
     for mutation in mutations:
         mutation["localization_status"] = (
             "ambiguous" if mutation["repeat_index"] >= uncertain_index else "resolved"
         )
+        is_fs = bool(mutation.get("frameshift"))
+        mutation["produces_muc1_fs"] = bool(
+            is_fs
+            and mutation.get("reading_frame_shift") == "+1_mod3"
+            and fs_result.produces_muc1_fs
+        )
+        mutation["premature_stop_before_canonical_ptc"] = bool(
+            is_fs and fs_result.premature_stop_before_canonical_ptc
+        )
+        mutation["ptc_in_exon2"] = fs_result.ptc_in_exon2
+        mutation["ptc_offset_post_vntr_bp"] = fs_result.ptc_offset_post_vntr_bp
     result.update(
         {
             "sequence_length": len(sequence),
@@ -553,81 +554,7 @@ def classify_sequence(
                 else "insufficient_evidence"
             ),
             "confidence_semantics": "heuristic_dictionary_fit_not_probability",
+            "muc1_fs": fs_result.to_dict(),
         }
     )
-    return result
-
-
-def validate_mutations_against_vcf(
-    classification_result: dict,
-    vcf_variants: list[dict] | None = None,
-    flank_length: int = 500,
-    unit_length: int = 60,
-    boundary_repeats: int | None = None,
-    boundary_penalty: float | None = None,
-    *,
-    sequence: str | None = None,
-    repeat_dict: RepeatDictionary | None = None,
-    consensus_context: dict | None = None,
-    settings: ConfidenceSettings | None = None,
-) -> dict:
-    """Annotate exact VCF sequence concordance and heuristic evidence weights.
-
-    Exact support requires actual reference/consensus replay context, the observed
-    VNTR sequence and dictionary. Legacy position/QUAL-only records cannot prove
-    variant identity. This is concordance with the source VCF, not independent
-    validation. ``flank_length``/``unit_length`` remain compatibility arguments.
-    """
-    from muc_one_span.variant_support import mutation_concordance
-
-    result = classification_result.copy()
-    result["mutations_detected"] = [m.copy() for m in result.get("mutations_detected", [])]
-    result["repeats"] = [r.copy() for r in result.get("repeats", [])]
-
-    if vcf_variants is None:
-        return result
-
-    effective = settings or DEFAULT_SETTINGS.confidence
-    boundary_count = effective.boundary_repeats if boundary_repeats is None else boundary_repeats
-    boundary_weight = effective.boundary_penalty if boundary_penalty is None else boundary_penalty
-    total_repeats = len(result["repeats"])
-    support = mutation_concordance(result, vcf_variants, sequence, repeat_dict, consensus_context)
-
-    for mutation in result["mutations_detected"]:
-        repeat_idx = mutation["repeat_index"]
-        status, supporting = support[repeat_idx]
-        mutation["vcf_support"] = bool(supporting)
-        mutation["vcf_support_status"] = status
-        mutation["vcf_qual"] = max((v.get("qual") or 0.0 for v in supporting), default=0.0)
-
-        # Check if mutation is near the allele boundary.
-        # Only apply to alleles long enough for boundary to be meaningful
-        # (at least 2x boundary_repeats).
-        is_boundary = (
-            total_repeats > 2 * boundary_count and repeat_idx > total_repeats - boundary_count
-        )
-        mutation["boundary"] = is_boundary
-
-        # Adjust confidence in the corresponding repeat
-        if repeat_idx - 1 < len(result["repeats"]):
-            repeat_result = result["repeats"][repeat_idx - 1]
-            base_confidence = repeat_result.get("confidence", 1.0)
-            if supporting:
-                vcf_score = _qual_to_confidence(mutation["vcf_qual"], settings=effective)
-            elif status == "absent":
-                vcf_score = effective.absent_weight
-            else:
-                vcf_score = 1.0
-            confidence = base_confidence * vcf_score
-            # Apply boundary penalty for mutations near allele ends
-            if is_boundary:
-                confidence *= boundary_weight
-            repeat_result["confidence"] = round(confidence, 4)
-
-    # Recompute allele_confidence
-    confidences = [r.get("confidence", 1.0) for r in result["repeats"]]
-    result["allele_confidence"] = (
-        round(sum(confidences) / len(confidences), 4) if confidences else 0.0
-    )
-
     return result
