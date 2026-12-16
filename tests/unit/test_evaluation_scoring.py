@@ -394,3 +394,114 @@ def test_continuous_muc1_fs_and_wt_length_metrics_and_stratum_concordance():
     assert empty_muc1_fs["frameshift_pos_error_units"]["mae"] is None
     assert empty_muc1_fs["muc1_fs_aa_error"]["mae"] is None
     assert empty_muc1_fs["exploratory_stratum_780_concordance"]["value"] is None
+
+
+def test_benign_inframe_and_plus2_truth_controls_do_not_penalize_supported_metrics():
+    from dataclasses import replace
+
+    benign_truth = Event(
+        18,
+        "X",
+        "insCCC_benign",
+        frameshift=False,
+        template_match=True,
+        reading_frame_shift="in_frame",
+        produces_muc1_fs=False,
+        mutation_type="benign_inframe",
+    )
+    benign_pred = replace(benign_truth, read_support_status="supported")
+    assert not benign_pred.supported
+
+    plus2_truth = Event(
+        18,
+        "X",
+        "delC_minus1_hp",
+        frameshift=True,
+        template_match=True,
+        reading_frame_shift="+2_mod3",
+        produces_muc1_fs=False,
+        mutation_type="real",
+    )
+    plus2_pred = replace(plus2_truth, read_support_status="supported")
+    assert not plus2_pred.supported
+
+    dupc_truth = Event(
+        18,
+        "X",
+        "dupC",
+        frameshift=True,
+        template_match=True,
+        reading_frame_shift="+1_mod3",
+        produces_muc1_fs=True,
+        mutation_type="real",
+    )
+    dupc_pred = replace(dupc_truth, read_support_status="supported")
+    assert dupc_pred.supported
+
+    s_benign = evaluate(
+        [hap("h1", "A", [benign_truth])],
+        [
+            replace(
+                pred("p1", "A", [benign_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    assert s_benign["mutation_positive_truth"] is False
+    assert s_benign["pathogenic_truth_events"] == 0
+    assert s_benign["metrics"]["event_tp"] == {"min": 1, "max": 1}
+    assert s_benign["metrics"]["supported_event_fn"] == {"min": 0, "max": 0}
+    assert s_benign["supported_normal_true_negative"] is True
+    assert s_benign["supported_normal_false_positive"] is False
+
+    s_plus2 = evaluate(
+        [hap("h1", "A", [plus2_truth])],
+        [
+            replace(
+                pred("p1", "A", [plus2_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    assert s_plus2["mutation_positive_truth"] is False
+    assert s_plus2["metrics"]["supported_event_fn"] == {"min": 0, "max": 0}
+
+    s_dupc = evaluate(
+        [hap("h1", "A", [dupc_truth])],
+        [
+            replace(
+                pred("p1", "A", [dupc_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    totals = aggregate([s_benign, s_plus2, s_dupc])["totals"]
+    assert totals["pathogenic_truth_events"] == 1
+    assert totals["supported_event_recall"] == {"numerator": 1, "denominator": 1, "value": 1.0}
+    assert totals["supported_sample_alarm_sensitivity"] == {
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0,
+    }
+    assert totals["supported_normal_specificity"] == {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0,
+    }
+
+    # A false pathogenic call on a benign_inframe control MUST be scored as a supported FP.
+    s_fp = evaluate(
+        [hap("h1", "A", [benign_truth])],
+        [
+            replace(
+                pred("p1", "A", [dupc_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    assert s_fp["metrics"]["supported_event_fp"] == {"min": 1, "max": 1}
+    assert s_fp["supported_normal_false_positive"] is True

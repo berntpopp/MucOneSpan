@@ -47,6 +47,15 @@ def _ratio(numerator: int, denominator: int) -> dict[str, Any]:
     }
 
 
+def _is_pathogenic_truth_event(e: Event) -> bool:
+    """Return True for truth events expected to produce pathogenic MUC1-fs."""
+    return (
+        e.mutation_type != "benign_inframe"
+        and e.reading_frame_shift not in ("in_frame", "+2_mod3")
+        and e.produces_muc1_fs is not False
+    )
+
+
 def _truth_fs_pos(hap: TruthHaplotype) -> int | None:
     if isinstance(hap.muc1_fs, dict):
         if hap.muc1_fs.get("produces_muc1_fs") is True and isinstance(
@@ -55,12 +64,7 @@ def _truth_fs_pos(hap: TruthHaplotype) -> int | None:
             return int(hap.muc1_fs["frameshift_repeat_index"])
         return None
     fs = [
-        e
-        for e in hap.events
-        if e.mutation_type != "benign_inframe"
-        and e.reading_frame_shift not in ("in_frame", "+2_mod3")
-        and e.produces_muc1_fs is not False
-        and isinstance(e.repeat_index, int)
+        e for e in hap.events if _is_pathogenic_truth_event(e) and isinstance(e.repeat_index, int)
     ]
     return int(fs[0].repeat_index) if len(fs) == 1 and fs[0].repeat_index is not None else None
 
@@ -252,6 +256,9 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
         warnings.append(f"Unproven duplicate allele observations: {duplicates}")
     alternatives: list[dict[str, Any]] = []
     total_events = sum(len(h.events) for h in truth.haplotypes)
+    pathogenic_truth_events = sum(
+        sum(_is_pathogenic_truth_event(e) for e in h.events) for h in truth.haplotypes
+    )
     for pairs in assignment.alternatives:
         metrics = dict.fromkeys(
             (
@@ -290,13 +297,18 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
             if pi in recoverable:
                 metrics["independent_sequence_exact"] += int(t.sequence == p.sequence)
                 metrics["independent_structure_exact"] += int(t.structure == p.structure)
-            for prefix, events in [
-                ("", p.events),
-                ("supported_", tuple(e for e in p.events if e.supported)),
-                ("legacy_supported_", tuple(e for e in p.events if e.legacy_supported)),
+            t_pathogenic = tuple(e for e in t.events if _is_pathogenic_truth_event(e))
+            for prefix, expected_events, events in [
+                ("", t.events, p.events),
+                ("supported_", t_pathogenic, tuple(e for e in p.events if e.supported)),
+                (
+                    "legacy_supported_",
+                    t_pathogenic,
+                    tuple(e for e in p.events if e.legacy_supported),
+                ),
             ]:
                 for suffix, count in zip(
-                    ("tp", "fn", "fp"), score_events(t.events, events), strict=True
+                    ("tp", "fn", "fp"), score_events(expected_events, events), strict=True
                 ):
                     metrics[f"{prefix}event_{suffix}"] += count
             denominator = max(len(t.sequence), len(p.sequence))
@@ -326,7 +338,12 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
         missing = [h for i, h in enumerate(truth.haplotypes) if i not in {ti for ti, _ in pairs}]
         extra = [p for i, p in enumerate(predictions) if i not in {pi for _, pi in pairs}]
         for prefix in ("", "supported_", "legacy_supported_"):
-            metrics[f"{prefix}event_fn"] += sum(len(t.events) for t in missing)
+            if prefix:
+                metrics[f"{prefix}event_fn"] += sum(
+                    sum(_is_pathogenic_truth_event(e) for e in t.events) for t in missing
+                )
+            else:
+                metrics[f"{prefix}event_fn"] += sum(len(t.events) for t in missing)
             if not prefix:
                 extra_events = sum(len(p.events) for p in extra)
             elif prefix == "supported_":
@@ -364,12 +381,13 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
     supported_positive = any(e.supported for p in predictions for e in p.events)
     legacy_supported_positive = any(e.legacy_supported for p in predictions for e in p.events)
     # A normal no-call cannot become a TN through absence of candidate events.
-    assessed_normal = (
-        total_events == 0
-        and observation.status == "completed"
+    completed_diploid = (
+        observation.status == "completed"
         and independent
         and len(predictions) == len(truth.haplotypes)
     )
+    assessed_normal = total_events == 0 and completed_diploid
+    assessed_non_pathogenic = pathogenic_truth_events == 0 and completed_diploid
     return {
         "sample": truth.name,
         "independent_haplotype_evidence": independent,
@@ -390,6 +408,7 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
         "truth_status": "valid",
         "truth_haplotypes": len(truth.haplotypes),
         "truth_events": total_events,
+        "pathogenic_truth_events": pathogenic_truth_events,
         "predicted_alleles": len(predictions),
         "missing_alleles": max(0, len(truth.haplotypes) - len(predictions)),
         "independent_missing_alleles": max(0, len(truth.haplotypes) - len(recoverable)),
@@ -404,14 +423,18 @@ def evaluate_sample(truth: TruthSample, observation: RunObservation) -> dict[str
         "sample_alarm": positive,
         "supported_sample_alarm": supported_positive,
         "legacy_supported_sample_alarm": legacy_supported_positive,
-        "supported_normal_true_negative": assessed_normal and not supported_positive,
-        "supported_normal_false_positive": total_events == 0 and supported_positive,
-        "legacy_supported_normal_true_negative": assessed_normal and not legacy_supported_positive,
-        "legacy_supported_normal_false_positive": total_events == 0 and legacy_supported_positive,
+        "supported_normal_true_negative": assessed_non_pathogenic and not supported_positive,
+        "supported_normal_false_positive": pathogenic_truth_events == 0 and supported_positive,
+        "legacy_supported_normal_true_negative": (
+            assessed_non_pathogenic and not legacy_supported_positive
+        ),
+        "legacy_supported_normal_false_positive": (
+            pathogenic_truth_events == 0 and legacy_supported_positive
+        ),
         "normal_assessable": assessed_normal,
         "normal_true_negative": assessed_normal and not positive,
         "normal_false_positive": total_events == 0 and positive,
-        "mutation_positive_truth": total_events > 0,
+        "mutation_positive_truth": pathogenic_truth_events > 0,
         "event_annotation_assessable": all(
             e.repeat_index is not None and e.parent is not None and e.name is not None
             for p in predictions
@@ -438,13 +461,16 @@ def aggregate(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
     for key in (
         "truth_haplotypes",
         "truth_events",
+        "pathogenic_truth_events",
         "predicted_alleles",
         "missing_alleles",
         "independent_missing_alleles",
         "unproven_duplicate_alleles",
         "extra_alleles",
     ):
-        totals[key] = sum(s[key] for s in valid)
+        totals[key] = sum(
+            s.get(key, s["truth_events"] if key == "pathogenic_truth_events" else 0) for s in valid
+        )
     metrics = (
         {
             key: {bound: sum(s["metrics"][key][bound] for s in valid) for bound in ("min", "max")}
@@ -460,7 +486,8 @@ def aggregate(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
     for prefix in ("", "supported_", "legacy_supported_"):
         tp, fp = bound(f"{prefix}event_tp"), bound(f"{prefix}event_fp", "max")
-        totals[f"{prefix}event_recall"] = _ratio(tp, totals["truth_events"])
+        denom = totals["pathogenic_truth_events"] if prefix else totals["truth_events"]
+        totals[f"{prefix}event_recall"] = _ratio(tp, denom)
         totals[f"{prefix}event_precision"] = _ratio(tp, tp + fp)
     totals["literal_sequence_accuracy"] = _ratio(
         bound("sequence_exact"), totals["truth_haplotypes"]
@@ -511,19 +538,21 @@ def aggregate(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
     for prefix in ("", "supported_", "legacy_supported_"):
         alarms = sum(s[f"{prefix}sample_alarm"] for s in valid)
         true_alarms = sum(
-            s["mutation_positive_truth"] and s[f"{prefix}sample_alarm"] for s in valid
+            (s["mutation_positive_truth"] if prefix else s["truth_events"] > 0)
+            and s[f"{prefix}sample_alarm"]
+            for s in valid
         )
         totals[f"{prefix}sample_alarm_precision"] = _ratio(true_alarms, alarms)
     totals["normal_specificity"] = _ratio(
         sum(s["normal_true_negative"] for s in valid),
         sum(s["normal_true_negative"] or s["normal_false_positive"] for s in valid),
     )
-    normal_count = sum(not s["mutation_positive_truth"] for s in valid)
+    normal_count = sum(s["truth_events"] == 0 for s in valid)
     totals["normal_confident_negative_rate"] = _ratio(
         sum(s["normal_true_negative"] for s in valid), normal_count
     )
     totals["normal_unresolved_negative_count"] = sum(
-        not s["mutation_positive_truth"] and not s["normal_true_negative"] and not s["sample_alarm"]
+        s["truth_events"] == 0 and not s["normal_true_negative"] and not s["sample_alarm"]
         for s in valid
     )
     totals["resolved_reconstruction_call_rate"] = _ratio(
@@ -537,8 +566,8 @@ def aggregate(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
         len(valid),
     )
     totals["sample_alarm_sensitivity"] = _ratio(
-        sum(s["mutation_positive_truth"] and s["sample_alarm"] for s in valid),
-        sum(s["mutation_positive_truth"] for s in valid),
+        sum((s["truth_events"] > 0) and s["sample_alarm"] for s in valid),
+        sum(s["truth_events"] > 0 for s in valid),
     )
     totals["muc1_fs"] = _aggregate_muc1_fs(valid)
     return {

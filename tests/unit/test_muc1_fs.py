@@ -273,3 +273,64 @@ def test_segment_vntr_unit_bounds_absorbs_terminal_insertion_dupa(rd: RepeatDict
 
     # summarize_summary_muc1_fs returns None for legacy summaries without muc1_fs
     assert summarize_summary_muc1_fs({"classifications": {"allele_1": {"mutations": []}}}) is None
+
+
+@pytest.mark.parametrize(("alt_base", "expected_junction_aa"), [("G", "G"), ("C", "R"), ("T", "C")])
+def test_repeat9_final_base_synonymous_snp_stays_pathogenic_muc1_fs(
+    rd: RepeatDictionary, alt_base: str, expected_junction_aa: str
+) -> None:
+    """Repeat-9 60A>G/C/T changes only the junction codon (TCA synonymous in WT); stays MUC1-fs."""
+    from muc_one_span.muc1_fs import MUC1FS_TAIL_CORE_AA
+
+    dupc = apply_mutation(rd.repeats["X"], rd.mutations["dupC"]["changes"])
+    rep9 = rd.repeats["9"]
+    assert rep9.endswith("TCA")
+    mut_rep9 = rep9[:-1] + alt_base
+    symbols = ["1", "2", "3", "4", "5", *(["X"] * 20), "6", "7", "8", "9"]
+    seqs = [rd.repeats[s] for s in symbols]
+    seqs[14] = dupc
+    seqs[-1] = mut_rep9
+    vntr = "".join(seqs)
+    res = analyze_exon2_frameshift(
+        vntr,
+        rd.flanking_right,
+        repeat_symbols=symbols,
+        repeat_lengths=[len(s) for s in seqs],
+        repeats_dict=rd.repeats,
+        mutated_repeat_index=15,
+    )
+    assert res.has_canonical_muc1_fs_tail is True
+    assert res.produces_muc1_fs is True
+    assert res.fs_peptide_tail == expected_junction_aa + MUC1FS_TAIL_CORE_AA
+
+
+def test_exact_dp_segmentation_not_hijacked_by_repeat7_and_matches_closest_repeat(
+    rd: RepeatDictionary,
+) -> None:
+    """Exact backward DP avoids +42bp Repeat-7 phase hijack and infers closest canonical repeat."""
+    from muc_one_span.muc1_fs import segment_vntr_unit_bounds
+
+    x = rd.repeats["X"]
+    x_snp = x[:10] + ("A" if x[10] != "A" else "T") + x[11:]
+    vntr_snp, _, lengths_snp = _build_allele(
+        rd, ["X", "X", "X", "X", "X"], mut_pos_1based=7, mut_seq=x_snp
+    )
+    bounds = segment_vntr_unit_bounds(vntr_snp, set(rd.repeats.values()), unit_len=60)
+    assert [bounds[i + 1] - bounds[i] for i in range(len(bounds) - 1)] == lengths_snp
+
+    for mut_name, parent in (("del18_31", "X"), ("ins25bp", "X"), ("insC_pos23", "A")):
+        mut_seq = apply_mutation(rd.repeats[parent], rd.mutations[mut_name]["changes"])
+        inner = ["X"] * 5 + [parent] + ["X"] * 14
+        vntr, symbols, lengths = _build_allele(rd, inner, mut_pos_1based=11, mut_seq=mut_seq)
+        exact = analyze_exon2_frameshift(
+            vntr,
+            rd.flanking_right,
+            repeat_symbols=symbols,
+            repeat_lengths=lengths,
+            repeats_dict=rd.repeats,
+            mutated_repeat_index=11,
+        )
+        raw = analyze_exon2_frameshift(vntr, rd.flanking_right, repeats_dict=rd.repeats)
+        assert raw.total_vntr_units == exact.total_vntr_units == len(symbols), mut_name
+        assert raw.frameshift_repeat_index == exact.frameshift_repeat_index == 11, mut_name
+        assert raw.muc1_fs_translated_aa == exact.muc1_fs_translated_aa, mut_name

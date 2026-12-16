@@ -219,3 +219,17 @@ def test_run_tool_iter_not_found_raises():
 
     with pytest.raises(FileNotFoundError, match="Tool not found"):
         list(run_tool_iter(["nonexistent_tool_xyz_iter"]))
+
+
+def test_run_tool_iter_waits_for_clean_exit_after_stdout_eof():
+    import sys
+
+    from muc_one_span.tools import run_tool_iter
+
+    script = (
+        "import os, sys, time; "
+        "sys.stdout.write('ok\\n'); sys.stdout.flush(); "
+        "os.close(1); time.sleep(0.35); sys.exit(0)"
+    )
+    lines = list(run_tool_iter([sys.executable, "-c", script], timeout=5.0))
+    assert lines == ["ok\n"]

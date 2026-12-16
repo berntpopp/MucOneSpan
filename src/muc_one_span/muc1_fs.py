@@ -30,13 +30,11 @@ if TYPE_CHECKING:
     from muc_one_span.config import RepeatDictionary
 
 EXON1_EXON2_5P_AA_SHORT = 34  # NM_001204285.2 / ENST00000620103.4 (58 + 44 = 102 bp)
-EXON1_EXON2_5P_AA_LONG = 43  # rs4072037 +9aa alternative acceptor (58 + 71 = 129 bp)
 EXON2_3P_LEN_BP = 324  # right_flank[:324], strictly before Intron 2 GTGAGT
 EXON2_SPLICE_DONOR = "GTGAGT"
 MUC1FS_PTC_OFFSET_BP = 92  # 0-based start of canonical TGA in right_flank
 MUC1FS_TAIL_AA = "SFYSGAQRHLCQGYHNPSQQEHSILNSQPPL"  # 31 aa (junction + right[2:92])
 MUC1FS_TAIL_CORE_AA = "FYSGAQRHLCQGYHNPSQQEHSILNSQPPL"  # 30 aa in right[2:92]
-MUC1FS_MOTIF_20AA = "SPRCHLGPGHQAGPGLHRPP"
 MUC1FS_MOTIF_16AA = "RCHLGPGHQAGPGLHR"
 OUAHMANE_EXPLORATORY_CUTOFF_AA = 780  # Exploratory cohort median only; never a diagnostic cutoff.
 EXPLORATORY_PROGNOSIS_NOTE = (
@@ -79,66 +77,109 @@ def reading_frame_shift_label(net_indel_bp: int) -> str:
 def segment_vntr_unit_bounds(vntr_seq: str, repeat_seqs: set[str], unit_len: int = 60) -> list[int]:
     """Segment a VNTR DNA sequence into repeat-unit boundaries ``[0, ..., len(vntr_seq)]``.
 
-    Matches canonical ``unit_len``-bp repeats greedily left-to-right and resyncs at the
-    next canonical repeat boundary whenever a mutated or SNP-carrying unit occurs.
+    Uses an exact O(n) backward dynamic program over canonical repeat anchors
+    maximizing ``(canonical_units, -gap_count, -total_gap_dev, terminal_ins_bonus)``
+    subject to every non-canonical unit having length ``>= unit_len // 2``.
     """
+    from bisect import bisect_left
+
     vntr = vntr_seq.upper()
     n = len(vntr)
     if n == 0:
         return [0]
-    prefixes = {s[:6] for s in repeat_seqs if len(s) >= 6}
+    if unit_len <= 0 or n < unit_len or not repeat_seqs:
+        return [0, n]
+
+    half_unit = max(1, unit_len // 2)
+    canon_starts = [i for i in range(n - unit_len + 1) if vntr[i : i + unit_len] in repeat_seqs]
+    if not canon_starts:
+        return [0, n]
+    canon_set = set(canon_starts)
+
+    nodes_set = {0, n}
+    for s in canon_starts:
+        nodes_set.add(s)
+        nodes_set.add(s + unit_len)
+    nodes = sorted(nodes_set)
+
+    dp: dict[int, tuple[int, int, int, int]] = {n: (0, 0, 0, 0)}
+    choice: dict[int, int] = {}
+
+    for pos in reversed(nodes[:-1]):
+        best_score: tuple[int, int, int, int] | None = None
+        best_next = -1
+
+        if pos in canon_set and (nxt := pos + unit_len) in dp:
+            c_units, c_gaps, c_dev, c_bonus = dp[nxt]
+            best_score, best_next = (c_units + 1, c_gaps, c_dev, c_bonus), nxt
+
+        ins_bonus = 1 if pos in canon_set else 0
+        idx = bisect_left(canon_starts, pos + half_unit)
+        stop_pos: int | None = None
+        while idx < len(canon_starts):
+            j = canon_starts[idx]
+            if stop_pos is not None and j >= stop_pos:
+                break
+            if j in dp and (j + unit_len) in dp:
+                if stop_pos is None:
+                    stop_pos = j + unit_len + half_unit
+                gap_len = j - pos
+                dev = abs(gap_len - max(1, round(gap_len / unit_len)) * unit_len)
+                c_units, c_gaps, c_dev, c_bonus = dp[j]
+                cand = (c_units, c_gaps - 1, c_dev - dev, c_bonus + ins_bonus)
+                if best_score is None or cand > best_score:
+                    best_score, best_next = cand, j
+            idx += 1
+
+        if n - pos >= half_unit and stop_pos is None:
+            gap_len = n - pos
+            dev = abs(gap_len - max(1, round(gap_len / unit_len)) * unit_len)
+            cand = (0, -1, -dev, ins_bonus)
+            if best_score is None or cand > best_score:
+                best_score, best_next = cand, n
+
+        if best_score is not None:
+            dp[pos], choice[pos] = best_score, best_next
+
+    if 0 not in choice:
+        return [0, n]
     bounds = [0]
     pos = 0
     while pos < n:
-        if pos + unit_len <= n and vntr[pos : pos + unit_len] in repeat_seqs:
-            after = pos + unit_len
-            if after == n or (
-                after + unit_len <= n and vntr[after : after + unit_len] in repeat_seqs
-            ):
-                pos = after
-                bounds.append(pos)
-                continue
-            # Absorb tiny trailing bases (< unit_len // 2) for terminal insertions (e.g. X:dupA).
-            half_unit = max(1, unit_len // 2)
-            if n - after < half_unit:
-                bounds.append(n)
-                break
-            absorbed: int | None = None
-            max_probe = min(after + half_unit - 1, n - unit_len)
-            for nxt in range(after + 1, max_probe + 1):
-                if prefixes and vntr[nxt : nxt + 6] not in prefixes:
-                    continue
-                if vntr[nxt : nxt + unit_len] in repeat_seqs:
-                    absorbed = nxt
-                    break
-            pos = absorbed if absorbed is not None else after
-            bounds.append(pos)
-            continue
-
-        fallback_nxt: int | None = None
-        chosen_nxt: int | None = None
-        limit = n - unit_len
-        for nxt in range(pos + 1, limit + 1):
-            if prefixes and vntr[nxt : nxt + 6] not in prefixes:
-                continue
-            if vntr[nxt : nxt + unit_len] not in repeat_seqs:
-                continue
-            if fallback_nxt is None:
-                fallback_nxt = nxt
-            after = nxt + unit_len
-            if after == n or (
-                after + unit_len <= n and vntr[after : after + unit_len] in repeat_seqs
-            ):
-                chosen_nxt = nxt
-                break
-
-        nxt_pos = chosen_nxt if chosen_nxt is not None else fallback_nxt
-        if nxt_pos is None:
-            bounds.append(n)
-            break
-        bounds.append(nxt_pos)
-        pos = nxt_pos
+        pos = choice[pos]
+        bounds.append(pos)
     return bounds
+
+
+def _closest_canonical_repeat(mut_unit: str, repeats_dict: Mapping[str, str]) -> str:
+    """Infer the closest canonical repeat to ``mut_unit`` by split-match + LCP/LCS."""
+    best_key = (-1, -1, -1)
+    best_seq = ""
+    m_len = len(mut_unit)
+    for sym in sorted(repeats_dict):
+        cand = repeats_dict[sym].upper()
+        c_len = len(cand)
+        limit = min(m_len, c_len)
+        lcp = 0
+        while lcp < limit and mut_unit[lcp] == cand[lcp]:
+            lcp += 1
+        lcs = 0
+        rem = limit - lcp
+        while lcs < rem and mut_unit[m_len - 1 - lcs] == cand[c_len - 1 - lcs]:
+            lcs += 1
+        pfx_eq = [0] * (limit + 1)
+        for k in range(limit):
+            pfx_eq[k + 1] = pfx_eq[k] + (mut_unit[k] == cand[k])
+        sfx_eq = 0
+        best_split = pfx_eq[limit]
+        for k in range(limit - 1, -1, -1):
+            sfx_eq += mut_unit[m_len - (limit - k)] == cand[c_len - (limit - k)]
+            if (total := pfx_eq[k] + sfx_eq) > best_split:
+                best_split = total
+        score = (best_split, lcp + lcs, lcp)
+        if score > best_key:
+            best_key, best_seq = score, cand
+    return best_seq
 
 
 def _count_motif_matches(
@@ -232,6 +273,10 @@ def _resolve_frameshift_origin(
     if fs_bp_start is not None and fs_unit_len is not None:
         base_aa = fs_bp_start // 3
         wt_unit = repeats_dict.get(fs_symbol, "").upper() if (repeats_dict and fs_symbol) else ""
+        if not wt_unit and repeats_dict:
+            wt_unit = _closest_canonical_repeat(
+                vntr[fs_bp_start : fs_bp_start + fs_unit_len], repeats_dict
+            )
         if wt_unit:
             wt_aa = dna_to_protein(wt_unit, include_stop=True)
             mut_slice_end = min(len(vntr), fs_bp_start + max(fs_unit_len, len(wt_unit)) + 2)
@@ -314,7 +359,7 @@ def analyze_exon2_frameshift(
     has_canonical_muc1_fs_tail = (
         reading_frame_shift == "+1_mod3"
         and ptc_offset_post_vntr_bp == MUC1FS_PTC_OFFSET_BP
-        and prot_to_stop.endswith(MUC1FS_TAIL_AA)
+        and prot_to_stop.endswith(MUC1FS_TAIL_CORE_AA)
     )
     produces_muc1_fs = has_canonical_muc1_fs_tail
 
@@ -342,7 +387,7 @@ def analyze_exon2_frameshift(
         post_vntr_fs_tail_aa = max(0, stop_idx - total_vntr_aa)
         muc1_fs_translated_aa = max(0, stop_idx - start_aa)
         total_mutant_protein_aa: int | None = EXON1_EXON2_5P_AA_SHORT + len(prot_to_stop)
-        fs_peptide_tail = MUC1FS_TAIL_AA
+        fs_peptide_tail = prot_to_stop[-len(MUC1FS_TAIL_AA) :]
         muc1_fs_repeat_count, _ = _count_motif_matches(prot_to_stop)
     else:
         muc1_fs_vntr_aa = 0
@@ -418,31 +463,17 @@ def summarize_diploid_frameshift(
     shifted_haps = [h for h in hap_results if h.reading_frame_shift != "in_frame"]
     wt_haps = [h for h in hap_results if h.reading_frame_shift == "in_frame"]
 
-    primary: Exon2FrameshiftResult | None
-    if fs_haps:
-        chosen = fs_haps[0]
-        primary = chosen
-        mut_allele_repeats: int | None = chosen.total_vntr_units
-    elif shifted_haps:
-        chosen = shifted_haps[0]
-        primary = chosen
-        mut_allele_repeats = chosen.total_vntr_units
-    elif hap_results:
-        primary = hap_results[0]
-        mut_allele_repeats = None
-    else:
-        primary = None
-        mut_allele_repeats = None
-
-    wt_allele_repeats: int | None = wt_haps[0].total_vntr_units if wt_haps else None
-
-    hap_dicts: list[dict[str, Any]] = []
-    for idx, res in enumerate(hap_results):
-        entry = res.to_dict()
-        entry["haplotype_index"] = idx + 1
-        if record_ids is not None and idx < len(record_ids):
-            entry["record_id"] = record_ids[idx]
-        hap_dicts.append(entry)
+    primary = (fs_haps or shifted_haps or hap_results)[0] if hap_results else None
+    mut_allele_repeats = primary.total_vntr_units if (fs_haps or shifted_haps) and primary else None
+    wt_allele_repeats = wt_haps[0].total_vntr_units if wt_haps else None
+    hap_dicts = [
+        {
+            **res.to_dict(),
+            "haplotype_index": idx + 1,
+            **({"record_id": record_ids[idx]} if record_ids and idx < len(record_ids) else {}),
+        }
+        for idx, res in enumerate(hap_results)
+    ]
 
     return {
         "produces_muc1_fs": bool(fs_haps),
@@ -460,8 +491,8 @@ def summarize_diploid_frameshift(
         "mutant_allele_repeats": mut_allele_repeats,
         "ptc_in_exon2": primary.ptc_in_exon2 if primary else False,
         "ptc_offset_post_vntr_bp": primary.ptc_offset_post_vntr_bp if primary else None,
-        "premature_stop_before_canonical_ptc": (
-            primary.premature_stop_before_canonical_ptc if primary else False
+        "premature_stop_before_canonical_ptc": bool(
+            primary and primary.premature_stop_before_canonical_ptc
         ),
         "exploratory_research_use_only": True,
         "exploratory_note": EXPLORATORY_PROGNOSIS_NOTE,
@@ -478,12 +509,12 @@ def summarize_summary_muc1_fs(summary: Mapping[str, Any]) -> dict[str, Any] | No
     classifications = summary.get("classifications")
     if not isinstance(classifications, Mapping):
         return None
-    alleles_map = summary.get("alleles")
-    allele_fs: dict[str, dict[str, Any]] = {}
-    for key in sorted(classifications):
-        acls = classifications[key]
-        if isinstance(acls, Mapping) and isinstance(acls.get("muc1_fs"), Mapping):
-            allele_fs[key] = dict(acls["muc1_fs"])
+    allele_fs: dict[str, dict[str, Any]] = {
+        key: dict(acls["muc1_fs"])
+        for key in sorted(classifications)
+        if isinstance(acls := classifications[key], Mapping)
+        and isinstance(acls.get("muc1_fs"), Mapping)
+    }
     if not allele_fs:
         return None
 
@@ -506,27 +537,10 @@ def summarize_summary_muc1_fs(summary: Mapping[str, Any]) -> dict[str, Any] | No
         mut_repeats = None
 
     wt_repeats: int | None = wt_entries[0][1].get("total_vntr_units") if wt_entries else None
-    if (
-        wt_repeats is None
-        and primary.get("reading_frame_shift", "in_frame") == "in_frame"
-        and isinstance(alleles_map, Mapping)
-    ):
-        for akey in sorted(alleles_map):
-            a_entry = alleles_map[akey]
-            if (
-                akey not in allele_fs
-                and akey in ("allele_1", "allele_2")
-                and isinstance(a_entry, Mapping)
-                and isinstance(a_entry.get("length"), int)
-            ):
-                wt_repeats = int(a_entry["length"])
-                break
-
     dispersion: dict[str, Any] | None = None
     primary_cls = classifications.get(primary_key)
     if isinstance(primary_cls, Mapping):
-        raw_disp = primary_cls.get("localization_dispersion_qc")
-        if isinstance(raw_disp, Mapping):
+        if isinstance(raw_disp := primary_cls.get("localization_dispersion_qc"), Mapping):
             dispersion = dict(raw_disp)
         else:
             for m in primary_cls.get("mutations", []):
@@ -564,8 +578,7 @@ def summarize_summary_muc1_fs(summary: Mapping[str, Any]) -> dict[str, Any] | No
 
 
 def exploratory_stratum_780(
-    muc1_fs_translated_aa: int | None,
-    produces_muc1_fs: bool,
+    muc1_fs_translated_aa: int | None, produces_muc1_fs: bool
 ) -> str | None:
     """Return exploratory Ouahmane et al. (2026) ``<=780aa`` / ``>780aa`` stratum.
 
@@ -599,11 +612,14 @@ def localization_dispersion_qc(
     ordered = sorted(read_repeat_indices)
     med = float(statistics.median(ordered))
     mad = float(statistics.median([abs(x - med) for x in ordered]))
-    if n >= 2:
-        q1, _, q3 = statistics.quantiles(ordered, n=4, method="inclusive")
-        iqr = float(q3 - q1)
-    else:
-        iqr = 0.0
+    iqr = (
+        float(
+            statistics.quantiles(ordered, n=4, method="inclusive")[2]
+            - statistics.quantiles(ordered, n=4, method="inclusive")[0]
+        )
+        if n >= 2
+        else 0.0
+    )
     anchor = consensus_repeat_index if consensus_repeat_index is not None else round(med)
     exact_frac = sum(x == anchor for x in ordered) / n
     within1_frac = sum(abs(x - anchor) <= 1 for x in ordered) / n

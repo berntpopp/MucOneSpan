@@ -191,7 +191,27 @@ def test_minus1_plus2_and_premature_stop_never_call_pathogenic(
         assert ">Tier A<" not in html_m1
         html_tr = generate_report(s_trunc, tmp_path / "tr.html", repeat_dict=RD).read_text()
         assert "Truncated (+1 PTC)" in html_tr
+        assert "-600 bp (premature)" in html_tr
+        assert "+-600" not in html_tr
         assert ">Tier A<" not in html_tr
+
+        compound_mut = {
+            "repeat_index": 10,
+            "closest_type": "X",
+            "mutation_name": "dupC",
+            "template_match": True,
+            "frameshift": True,
+            "reading_frame_shift": "+1_mod3",
+            "produces_muc1_fs": False,
+            "premature_stop_before_canonical_ptc": False,
+            "localization_status": "resolved",
+            "read_support": {"status": "supported", "alt": 390, "n": 400},
+        }
+        html_cmp = generate_report(
+            _base_summary({"mutations": [compound_mut]}), tmp_path / "cmp.html", repeat_dict=RD
+        ).read_text()
+        assert 'badge-warning">Non-MUC1-fs<' in html_cmp
+        assert 'badge-danger">Frameshift<' not in html_cmp
 
 
 def test_hybrid_tier_a_repeat_dict_forwarding_and_exploratory_html(tmp_path) -> None:

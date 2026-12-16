@@ -276,6 +276,8 @@
               <span class="badge badge-warning">Non-MUC1-fs (-1/+2)</span>
             {% elif m.get("premature_stop_before_canonical_ptc") %}
               <span class="badge badge-warning">Truncated (+1 PTC)</span>
+            {% elif m.get("produces_muc1_fs") is false %}
+              <span class="badge badge-warning">Non-MUC1-fs</span>
             {% else %}
               <span class="badge badge-danger">Frameshift</span>
             {% endif %}
@@ -374,7 +376,7 @@
         </td>
         <td>
           {% if muc1_fs_summary.ptc_in_exon2 %}
-            +{{ muc1_fs_summary.ptc_offset_post_vntr_bp }} bp{% if muc1_fs_summary.premature_stop_before_canonical_ptc %} (premature){% endif %}
+            {{ "+" if muc1_fs_summary.ptc_offset_post_vntr_bp >= 0 else "" }}{{ muc1_fs_summary.ptc_offset_post_vntr_bp }} bp{% if muc1_fs_summary.premature_stop_before_canonical_ptc %} (premature){% endif %}
           {% else %}
             None
           {% endif %}

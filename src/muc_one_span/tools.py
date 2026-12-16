@@ -156,6 +156,7 @@ def run_tool_iter(
     import io
     import math
     import threading
+    import time
 
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
         raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
@@ -220,7 +221,9 @@ def run_tool_iter(
 
     timed_out = threading.Event()
     timer: threading.Timer | None = None
+    deadline: float | None = None
     if timeout is not None:
+        deadline = time.monotonic() + timeout
 
         def _on_timeout() -> None:
             timed_out.set()
@@ -230,25 +233,41 @@ def run_tool_iter(
         timer.daemon = True
         timer.start()
 
+    eof_reached = False
     try:
         if proc.stdout is not None:
             yield from proc.stdout
+        eof_reached = True
     finally:
-        if timer is not None:
-            timer.cancel()
         if proc.stdout is not None and hasattr(proc.stdout, "close"):
             proc.stdout.close()
         if hasattr(proc, "poll"):
-            with contextlib.suppress(subprocess.TimeoutExpired, AttributeError):
-                proc.wait(timeout=0.2)
-            if proc.poll() is None:
-                _kill_process_group(proc, signal.SIGTERM)
+            if eof_reached and not timed_out.is_set():
+                wait_timeout = (
+                    max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                )
                 with contextlib.suppress(subprocess.TimeoutExpired, AttributeError):
-                    proc.wait(timeout=1.0)
+                    proc.wait(timeout=wait_timeout)
                 if proc.poll() is None:
+                    timed_out.set()
                     _kill_process_group(proc, signal.SIGKILL)
                     with contextlib.suppress(subprocess.TimeoutExpired, AttributeError):
                         proc.wait(timeout=1.0)
+            else:
+                if timer is not None:
+                    timer.cancel()
+                with contextlib.suppress(subprocess.TimeoutExpired, AttributeError):
+                    proc.wait(timeout=0.2)
+                if proc.poll() is None:
+                    _kill_process_group(proc, signal.SIGTERM)
+                    with contextlib.suppress(subprocess.TimeoutExpired, AttributeError):
+                        proc.wait(timeout=1.0)
+                    if proc.poll() is None:
+                        _kill_process_group(proc, signal.SIGKILL)
+                        with contextlib.suppress(subprocess.TimeoutExpired, AttributeError):
+                            proc.wait(timeout=1.0)
+        if timer is not None:
+            timer.cancel()
         stderr_thread.join(timeout=1.0)
         with contextlib.suppress(subprocess.TimeoutExpired, AttributeError):
             proc.wait(timeout=1.0)
