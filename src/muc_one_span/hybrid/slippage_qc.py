@@ -1,46 +1,42 @@
-"""Single-pass shadow and flank-band heterogeneity QC for PCR slippage verification.
-
-Reuses ``phase_sites.features(..., clean=..., impure=...)``, ``hybrid.stats``, and
-strand-aware ``run_minor.run_minor_sites`` over up to ``phase_max_site_reads`` reads to
-detect stacked pathogenic mosaics while recognising parent-derived repeat shifts and
-inherited parent homopolymer runs (``ParentSlippageModel``).
-"""
+"""Single-pass shadow and flank-band heterogeneity QC for PCR slippage verification."""
 
 from __future__ import annotations
 
+import math
 import random
 import statistics
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
-from muc_one_span.hybrid.align import Columns, edit_distance
+from muc_one_span.hybrid.align import Columns
 from muc_one_span.hybrid.known_events import KnownEventSites
 from muc_one_span.hybrid.phase_sites import Site, features, site_counts
-from muc_one_span.hybrid.polish import _runs
 from muc_one_span.hybrid.run_minor import CLEAN, length_aware_share_bound, run_minor_sites
-from muc_one_span.hybrid.spans import SpanRead
-from muc_one_span.hybrid.stats import (
-    PooledLooRates,
-    binom_upper_tail,
-    clean_run_excess_hits,
-    col_candidate_minor,
-    effective_shadow_settings,
+from muc_one_span.hybrid.slippage_parent import (
+    ParentSlippageModel,
+    _run_span_bounds,
     expected_run_lens_map,
-    gap_cols,
-    impure_group_excess_hits,
     inherited_long_window_excess,
-    ins_carrier_info,
-    minor_read_floor,
-    pooled_loo_bg,
-    shifted_bonf_cutoff,
-    shifted_clean_run_candidates,
-    tail_p1_background,
+    parent_explained_run_obs,
+    parent_unit_match,
+    unit_bounds,
+    unit_idx,
     unparented_run_minor_sites,
 )
-from muc_one_span.muc1_fs import segment_vntr_unit_bounds
+from muc_one_span.hybrid.spans import SpanRead
+from muc_one_span.hybrid.stats import (
+    _BINOM_ALPHA,
+    _MIN_RUN_SITES_READS,
+    _RUN_MINOR_MIN_RATIO,
+    PooledLooRates,
+    binom_rate_exceeds,
+    binom_upper_tail,
+    minor_read_floor,
+    pooled_loo_bg,
+)
 from muc_one_span.settings import HybridSettings
 
 _binom_upper_tail = binom_upper_tail
@@ -48,14 +44,14 @@ _pooled_loo_bg = pooled_loo_bg
 
 SLIPPAGE_MIN_VERIFY_READS = 3
 SLIPPAGE_SMALL_SHADOW_MAX = 20
-SLIPPAGE_RELAX_ALPHA_MIN_READS = 30
 SLIPPAGE_RUN_MINOR_MIN_RATIO = 2.5
 SLIPPAGE_RUN_MINOR_STRONG_RATIO = 5.0
 SLIPPAGE_RUN_MINOR_ALPHA = 0.05
 SLIPPAGE_BINOM_ALPHA = 0.01
 SLIPPAGE_SMALL_SHIFTED_BINOM_MAX = 0.0005
-_PARENT_UNIT_MAX_EDITS = 3
-_PARENT_UNIT_SAMPLE_CAP = 30
+_ISOLATED_LONG_RUN_MIN_LEN = 8
+_P1_AF_MIN = 0.10
+_P1_RARE_AF_MIN = 0.08
 _UNIT_PAD_BP = 5
 _UNIT_TAIL_EXCLUDE_BP = 10
 _UNIT_TAIL_MIN_LEN_BP = 30
@@ -69,17 +65,7 @@ class ShadowHet(NamedTuple):
 
 
 @dataclass(frozen=True)
-class ParentSlippageModel:
-    """Parent-derived allowed unit sequences and inherited long-HP shift windows."""
-
-    allowed_units: dict[int, frozenset[str]]
-    inherited_long_windows: tuple[tuple[int, int, int, int], ...]
-
-
-@dataclass(frozen=True)
 class _BandCtx:
-    """Shared read-table context passed across shifted-band heterogeneity helpers."""
-
     cons: str
     seqs: Sequence[str]
     projs: Sequence[Columns]
@@ -93,79 +79,67 @@ class _BandCtx:
     unit_bp: int
     known: KnownEventSites
     bounds: list[int]
-    benign_repeats: set[int]
-    parent_model: ParentSlippageModel | None
-    expected_lens: dict[Site, frozenset[int]]
-
-    def near_benign(self, pos: int) -> bool:
-        if self.parent_model is not None or not self.benign_repeats:
-            return False
-        rep = max(1, bisect_right(self.bounds, pos))
-        return any(abs(rep - bi) <= 1 for bi in self.benign_repeats)
-
-    def window_hit(self) -> bool:
-        if self.parent_model is None or not (wins := self.parent_model.inherited_long_windows):
-            return False
-        units, extra = {s: _unit_idx(self.bounds, s[1]) for s in self.meta}, {}
-        for lo_w, hi_w, _, _ in wins:
-            for u in range(lo_w, min(hi_w + 1, len(self.bounds) - 1)):
-                lo, hi = self.bounds[u], self.bounds[u + 1]
-                extra[u] = {
-                    i
-                    for i, p in enumerate(self.projs)
-                    if p.covers(lo, hi)
-                    and any(b == "C" for _, _, b in _runs(self.seqs[i][p.t2q[lo] : p.t2q[hi]], 8))
-                }
-        return inherited_long_window_excess(
-            wins,
-            units,
-            self.meta,
-            self.clean,
-            self.expected_lens,
-            self.settings,
-            extra_long_reads=extra,
-        )
-
-    def delta(self, pos: int, idxs: Sequence[int], *, exclude_tail: bool = False) -> int:
-        return _med_carrier_unit_delta(self, pos, idxs, exclude_tail=exclude_tail)
-
-    def parent_match(self, pos: int, idxs: Sequence[int]) -> bool:
-        return _parent_unit_match(self, pos, idxs)
+    benign: set[int]
+    pm: ParentSlippageModel | None
+    exp: dict[Site, frozenset[int]]
 
 
-def _unit_idx(bounds: list[int], pos: int) -> int:
-    return max(0, min(len(bounds) - 2, bisect_right(bounds, pos) - 1))
+def _near_benign(ctx: _BandCtx, pos: int) -> bool:
+    if ctx.pm is not None or not ctx.benign:
+        return False
+    rep = max(1, bisect_right(ctx.bounds, pos))
+    return any(abs(rep - bi) <= 1 for bi in ctx.benign)
 
 
-def unit_bounds(seq: str, repeat_seqs: set[str] | None, unit_bp: int) -> list[int]:
-    """Segment ``seq`` into repeat-unit boundaries via ``segment_vntr_unit_bounds``."""
-    bounds = (
-        segment_vntr_unit_bounds(seq, repeat_seqs, unit_len=unit_bp)
-        if repeat_seqs
-        else list(range(0, len(seq) + 1, unit_bp))
-    )
-    if not bounds or bounds[-1] != len(seq):
-        bounds.append(len(seq))
-    return bounds
+def _pmatch(ctx: _BandCtx, pos: int, idxs: Sequence[int]) -> bool:
+    b, pm = ctx.bounds, ctx.pm
+    return parent_unit_match(ctx.cons, ctx.seqs, ctx.projs, ctx.strands, b, pm, pos, idxs)
 
 
-def _run_span_bounds(
-    proj: Columns,
-    st: int,
-    en: int,
-    left_run_base: str | None = None,
-    right_run_base: str | None = None,
-) -> tuple[int, int]:
-    """Read slice ``(left, right)`` spanning consensus run ``[st, en)``, excluding adjacent stutter."""
-    left = proj.t2q[st - 1] + 1 if st > 0 else proj.t2q[st]
-    if left_run_base and st > 0:
-        ins_st = proj.ins.get(st, "")
-        left += len(ins_st) - len(ins_st.lstrip(left_run_base))
-    right = proj.t2q[en]
-    if right_run_base:
-        ins_en = proj.ins.get(en, "")
-        right -= len(ins_en) - len(ins_en.rstrip(right_run_base))
-    return left, max(left, right)
+def _delta(ctx: _BandCtx, pos: int, idxs: Sequence[int], *, exclude_tail: bool = False) -> int:
+    r = unit_idx(ctx.bounds, pos)
+    u_lo, u_hi = ctx.bounds[r], ctx.bounds[r + 1]
+    ex_tail = exclude_tail and (u_hi - u_lo) >= _UNIT_TAIL_MIN_LEN_BP
+    if ex_tail and pos < u_hi - _UNIT_TAIL_EXCLUDE_BP:
+        u_hi -= _UNIT_TAIL_EXCLUDE_BP
+    p_lo = max(0, u_lo - _UNIT_PAD_BP) if pos <= u_lo + 1 else u_lo
+    p_hi = min(len(ctx.cons), u_hi + _UNIT_PAD_BP) if pos >= u_hi - 1 else u_hi
+    ex = (u_lo - p_lo) + (p_hi - u_hi)
+    c_set = set(idxs)
+    cs: list[int] = []
+    ncs: list[int] = []
+    for i, p in enumerate(ctx.projs):
+        if p.covers(p_lo, p_hi):
+            (cs if i in c_set else ncs).append((p.t2q[p_hi] - p.t2q[p_lo]) - ex)
+    if not cs:
+        return 0
+    c_med = statistics.median(cs)
+    if not exclude_tail and u_hi - u_lo < ctx.unit_bp and round(c_med) == ctx.unit_bp:
+        return 0
+    ref_med = statistics.median(ncs) if ncs else float(u_hi - u_lo)
+    return round(c_med - ref_med)
+
+
+def _build_loo(
+    meta: Mapping[Site, tuple[str, int]],
+    rows: Sequence[Mapping[Site, int]],
+    exp_map: Mapping[Site, frozenset[int]] | None,
+) -> tuple[PooledLooRates, dict[Site, tuple[str, int, int, Counter[int]]]]:
+    rates, per_site = PooledLooRates(), {}
+    for site, (base, rl) in meta.items():
+        obs = Counter(row[site] for row in rows if site in row)
+        if (tot := sum(obs.values())) <= 0:
+            continue
+        rates.add_class(base, rl, tot)
+        exp, per_site[site] = exp_map.get(site) if exp_map else None, (base, rl, tot, obs)
+        for ol, cnt in obs.items():
+            if ol != rl and not (
+                exp and parent_explained_run_obs(ol, exp, base, rl, wide_c_tol=True)
+            ):
+                rates.add_obs(base, rl, ol - rl, cnt)
+                if abs(ol - rl) > 1:
+                    rates.add_obs(base, rl, ("wide", 1 if ol > rl else -1), cnt)
+    return rates, per_site
 
 
 def _clean_run_excess(
@@ -179,24 +153,70 @@ def _clean_run_excess(
     strands: list[str] | None = None,
     check_modal_drift: bool = False,
 ) -> list[tuple[Site, int, int, float, float]]:
-    """Return ``(site, ref_len, obs_len, rate, bg)`` for clean minors exceeding pooled LOO peers."""
-
-    def _share(s: Site, r: int, o: int) -> float | None:
-        assert strands is not None
-        return length_aware_share_bound(
-            clean, strands, meta, s, (r, o), SLIPPAGE_RUN_MINOR_ALPHA, settings
-        )
-
-    return clean_run_excess_hits(
-        meta,
-        clean,
-        settings,
-        wide_only_above=wide_only_above,
-        binom_cutoff=binom_cutoff,
-        expected_lens=expected_lens,
-        share_bound_fn=None if strands is None else _share,
-        check_modal_drift=check_modal_drift,
-    )
+    """Return ``(site, ref_len, obs_len, rate, bg)`` for clean minors exceeding LOO peers."""
+    if not meta or not clean:
+        return []
+    rates, per_site = _build_loo(meta, clean, expected_lens)
+    st_loo: dict[str, Any] | None = None
+    wide_only = wide_only_above is not None and len(clean) >= wide_only_above
+    bonf = binom_cutoff if binom_cutoff is not None else _BINOM_ALPHA / len(meta)
+    hits: list[tuple[Site, int, int, float, float]] = []
+    for site, (base, rl, c_tot, obs) in per_site.items():
+        n_cls = rates.cls_runs[(base, rl)]
+        exp = expected_lens.get(site) if expected_lens else None
+        modal = max(obs, key=lambda ln: (obs[ln], -abs(ln - rl))) if check_modal_drift else None
+        floor = minor_read_floor(c_tot, settings)
+        wide: dict[int, list[tuple[int, int]]] = {1: [], -1: []}
+        for ol, cnt in obs.items():
+            if ol == rl or (exp and parent_explained_run_obs(ol, exp, base, rl, wide_c_tol=True)):
+                continue
+            d, is_mod = ol - rl, check_modal_drift and ol == modal
+            if wide_only and abs(d) > 1 and not is_mod:
+                wide[1 if d > 0 else -1].append((ol, cnt))
+                continue
+            is_p1 = d > 0 and d % 3 == 1
+            eff_f = max(_MIN_RUN_SITES_READS, math.ceil(_P1_AF_MIN * c_tot)) if is_p1 else floor
+            low_n = cnt < eff_f or (n_cls < 2 and rl > _ISOLATED_LONG_RUN_MIN_LEN and d < 0)
+            if (wide_only and not is_p1 and not is_mod) or low_n:
+                continue
+            bg = rates.bg(base, rl, d, cnt, c_tot)
+            af = _P1_AF_MIN if is_p1 else settings.het_af_min
+            ok = binom_rate_exceeds(cnt, c_tot, bg, _RUN_MINOR_MIN_RATIO, af, bonf)
+            if not ok and is_p1 and n_cls >= 2 and strands and len(strands) == len(clean) >= 30:
+                if st_loo is None:
+                    st_loo = {
+                        st: _build_loo(
+                            meta,
+                            [r for s, r in zip(strands, clean, strict=True) if s == st],
+                            expected_lens,
+                        )
+                        for st in ("+", "-")
+                    }
+                st_b, min_r = (SLIPPAGE_RUN_MINOR_ALPHA / 2) / n_cls, settings.phase_min_minor_reads
+                for sr, sp in st_loo.values():
+                    if site in sp and (t_s := sp[site][2]) >= 15:
+                        c_s = sp[site][3].get(ol, 0)
+                        req_s, bg_s = (
+                            max(min_r, math.ceil(_P1_AF_MIN * t_s)),
+                            sr.bg(base, rl, d, c_s, t_s),
+                        )
+                        if c_s >= req_s and binom_rate_exceeds(
+                            c_s, t_s, bg_s, _RUN_MINOR_MIN_RATIO, _P1_AF_MIN, st_b
+                        ):
+                            ok, bg = True, bg_s
+                            break
+            if ok:
+                hits.append((site, rl, ol, cnt / c_tot, bg))
+        for sign, items in wide.items():
+            if not items or (n_cls < 2 and rl > _ISOLATED_LONG_RUN_MIN_LEN and sign < 0):
+                continue
+            cnt = sum(c for _, c in items)
+            bg = rates.bg(base, rl, ("wide", sign), cnt, c_tot)
+            req_w = min(floor, settings.phase_min_minor_reads)
+            if cnt >= req_w and binom_rate_exceeds(cnt, c_tot, bg, _RUN_MINOR_MIN_RATIO, 0.0, bonf):
+                top_ol = max(items, key=lambda kv: (kv[1], -abs(kv[0] - rl)))[0]
+                hits.append((site, rl, top_ol, cnt / c_tot, bg))
+    return hits
 
 
 def _impure_run_excess(
@@ -208,268 +228,244 @@ def _impure_run_excess(
     impure: list[dict[Site, int]],
     settings: HybridSettings,
     *,
+    cons: str = "",
     positive_only: bool = False,
     binom_cutoff: float | None = None,
 ) -> list[tuple[Site, list[int]]]:
-    """Return ``(site, idxs)`` for signature-grouped impure frameshifts exceeding pooled LOO peers."""
-    clean_totals, raw_impure = (
-        Counter(s for r in clean for s in r),
-        Counter(s for r in impure for s in r),
-    )
-    run_before, run_after = (
-        {st: b for (_k, st), (b, _rl) in meta.items()},
-        {st + rl: b for (_k, st), (b, rl) in meta.items()},
-    )
-    site_groups: dict[Site, dict[tuple[int, str], list[int]]] = {}
-    b_totals: dict[Site, int] = {}
-    rates = PooledLooRates()
-    for site, (base, ref_len) in meta.items():
-        if (b_tot := clean_totals.get(site, 0) + raw_impure.get(site, 0)) <= 0:
+    """Return ``(site, carrier_idxs)`` for impure frameshift groups exceeding LOO peer rate."""
+    if not meta:
+        return []
+    c_tot, r_imp = Counter(k for r in clean for k in r), Counter(k for r in impure for k in r)
+    ra = {st: b for (_, st), (b, _) in meta.items()}
+    rb_m = {st + rl: b for (_, st), (b, rl) in meta.items()}
+    b_tots, site_groups, rates = {}, {}, PooledLooRates()
+    for site, (base, rl) in meta.items():
+        if (b_tot := c_tot.get(site, 0) + r_imp.get(site, 0)) <= 0:
             continue
-        b_totals[site] = b_tot
-        rates.add_class(base, ref_len, b_tot)
-        st, en = site[1], site[1] + ref_len
-        if raw_impure.get(site, 0) == 0 or st == 0 or en >= cons_len:
+        b_tots[site] = b_tot
+        rates.add_class(base, rl, b_tot)
+        st, en = site[1], site[1] + rl
+        if r_imp.get(site, 0) == 0 or st == 0 or en >= cons_len:
             continue
         groups: dict[tuple[int, str], list[int]] = defaultdict(list)
         for i, row in enumerate(impure):
             if site in row and projs[i].covers(st, en):
-                left, right = _run_span_bounds(
-                    projs[i], st, en, run_after.get(st), run_before.get(en)
-                )
-                if ((span := right - left) - ref_len) % 3 != 0 and (
-                    nr := "".join(ch for ch in seqs[i][left:right] if ch != base)
-                ):
-                    groups[(1 if span > ref_len else -1, nr)].append(i)
+                left, right = _run_span_bounds(projs[i], st, en, ra.get(st), rb_m.get(en))
+                sl = seqs[i][left:right]
+                if st > 0 and cons and cons[st - 1] != base and sl.startswith(cons[st - 1]):
+                    sl = sl.lstrip(cons[st - 1])
+                if ((sp := len(sl)) - rl) % 3 != 0 and (nr := "".join(c for c in sl if c != base)):
+                    groups[((sp - rl) % 3, nr)].append(i)
         if groups:
             site_groups[site] = groups
             for sig, idxs in groups.items():
-                rates.add_obs(base, ref_len, sig, len(idxs))
-    return impure_group_excess_hits(
-        meta,
-        b_totals,
-        site_groups,
-        rates,
-        settings,
-        positive_only=positive_only,
-        binom_cutoff=binom_cutoff,
-    )
+                rates.add_obs(base, rl, sig, len(idxs))
+    bonf = binom_cutoff if binom_cutoff is not None else _BINOM_ALPHA / len(meta)
+    hits: list[tuple[Site, list[int]]] = []
+    for site, groups in site_groups.items():
+        base, rl, b_tot = *meta[site], b_tots[site]
+        f_std = minor_read_floor(b_tot, settings)
+        f_p1 = max(_MIN_RUN_SITES_READS, math.ceil(_P1_RARE_AF_MIN * b_tot))
+        for (m3, nr), idxs in groups.items():
+            req, af = (f_p1, _P1_RARE_AF_MIN) if m3 == 1 else (f_std, settings.het_af_min)
+            bg = rates.bg(base, rl, (m3, nr), len(idxs), b_tot)
+            ok_g = not (positive_only and m3 != 1) and len(idxs) >= req
+            if ok_g and binom_rate_exceeds(len(idxs), b_tot, bg, _RUN_MINOR_MIN_RATIO, af, bonf):
+                hits.append((site, idxs))
+    return hits
 
 
-def _parent_unit_match(ctx: _BandCtx, pos: int, carrier_idxs: Sequence[int]) -> bool:
-    """True when carrier reads' whole unit at ``pos`` matches an alternate parent unit."""
-    if ctx.parent_model is None:
-        return False
-    r_idx = _unit_idx(ctx.bounds, pos)
-    if not (allowed := ctx.parent_model.allowed_units.get(r_idx)):
-        return False
-    u_lo, u_hi = ctx.bounds[r_idx], ctx.bounds[r_idx + 1]
-    cons_unit = ctx.cons[u_lo:u_hi]
-    if not (alt_cands := [u for u in allowed if u != cons_unit]):
-        return False
-    d_cand, d_cons, r_lens, r_units = [], [], [], []
-    by_st: dict[str, list[int]] = {"+": [], "-": []}
-    for i in carrier_idxs:
-        if ctx.projs[i].covers(u_lo, u_hi):
-            r_unit = ctx.seqs[i][ctx.projs[i].t2q[u_lo] : ctx.projs[i].t2q[u_hi]]
-            r_units.append(r_unit)
-            r_lens.append(len(r_unit))
-            if (st := ctx.strands[i]) in by_st:
-                by_st[st].append(len(r_unit))
-            d_cand.append(min(edit_distance(r_unit, cand) for cand in alt_cands))
-            d_cons.append(edit_distance(r_unit, cons_unit))
-            if len(d_cand) >= _PARENT_UNIT_SAMPLE_CAP:
-                break
-    if not d_cand:
-        return False
-    best_cand = min(
-        alt_cands, key=lambda c: statistics.fmean(edit_distance(ru, c) for ru in r_units)
-    )
-    c_len = len(best_cand)
-    if len(by_st["+"]) >= 3 and len(by_st["-"]) >= 3:
-        mp, mm = statistics.median(by_st["+"]), statistics.median(by_st["-"])
-        len_ok = min(mp, mm) <= c_len + 0.5 and max(mp, mm) >= c_len - 1.5
-    else:
-        len_ok = c_len - 1.5 <= statistics.median(r_lens) <= c_len + 0.5
-    if not len_ok:
-        return False
-    cand_has_c8 = any(b == "C" for _, _, b in _runs(best_cand, 8))
-    if not cand_has_c8 and sum(
-        any(b == "C" for _, _, b in _runs(ru, 8)) for ru in r_units
-    ) * 4 >= len(r_units):
-        return False
-    return statistics.median(d_cand) <= _PARENT_UNIT_MAX_EDITS and statistics.fmean(
-        d_cand
-    ) < statistics.fmean(d_cons)
-
-
-def _med_carrier_unit_delta(
-    ctx: _BandCtx, pos: int, idxs: Sequence[int], *, exclude_tail: bool = False
-) -> int:
-    u_idx = _unit_idx(ctx.bounds, pos)
-    u_lo, u_hi = ctx.bounds[u_idx], ctx.bounds[u_idx + 1]
-    if exclude_tail and u_hi - u_lo >= _UNIT_TAIL_MIN_LEN_BP and pos < u_hi - _UNIT_TAIL_EXCLUDE_BP:
-        u_hi -= _UNIT_TAIL_EXCLUDE_BP
-    pad_lo = max(0, u_lo - _UNIT_PAD_BP) if pos <= u_lo + 1 else u_lo
-    pad_hi = min(len(ctx.cons), u_hi + _UNIT_PAD_BP) if pos >= u_hi - 1 else u_hi
-    extra, c_set = (u_lo - pad_lo) + (pad_hi - u_hi), set(idxs)
-    c_spans: list[int] = []
-    nc_spans: list[int] = []
-    for i, proj in enumerate(ctx.projs):
-        if proj.covers(pad_lo, pad_hi):
-            (c_spans if i in c_set else nc_spans).append(
-                (proj.t2q[pad_hi] - proj.t2q[pad_lo]) - extra
-            )
-    if not c_spans:
-        return 0
-    c_med = statistics.median(c_spans)
-    if not exclude_tail and u_hi - u_lo < ctx.unit_bp and round(c_med) == ctx.unit_bp:
-        return 0
-    return round(c_med - (statistics.median(nc_spans) if nc_spans else float(u_hi - u_lo)))
-
-
-def _shifted_ins_del_hit(ctx: _BandCtx) -> bool:
-    tail_p1_bg = tail_p1_background(ctx.meta, ctx.clean)
-    bonf_tail = SLIPPAGE_BINOM_ALPHA / max(1, len(ctx.bounds) - 1)
-    del_cols = gap_cols(ctx.counts, ctx.settings, SLIPPAGE_MIN_VERIFY_READS)
-    for (kind, pos), c in ctx.counts.items():
-        if (tot := sum(c.values())) < SLIPPAGE_MIN_VERIFY_READS:
-            continue
-        floor = minor_read_floor(tot, ctx.settings)
-        if kind == "ins" and tot - c.get("", 0) >= floor:
-            if (info := ins_carrier_info(ctx.feats, c, pos, floor)) is None:
-                continue
-            top_val, idxs = info
-            delta = ctx.delta(pos, idxs)
-            if delta > 0 and delta % 3 != 0 and not ctx.near_benign(pos):
-                u_idx = _unit_idx(ctx.bounds, pos)
-                at_tail = pos <= ctx.bounds[u_idx] + 1 or pos >= ctx.bounds[u_idx + 1] - 2
-                if (
-                    at_tail
-                    and top_val.strip("C") == ""
-                    and delta <= 3
-                    and tail_p1_bg > 0.0
-                    and binom_upper_tail(len(idxs), tot, tail_p1_bg) > bonf_tail
-                ):
-                    continue
-                if not ctx.parent_match(pos, idxs):
-                    return True
-        elif kind == "col" and pos in del_cols:
-            idxs = [i for i, row in enumerate(ctx.feats) if row.get(("col", pos)) == "-"]
-            delta = ctx.delta(pos, idxs, exclude_tail=True)
-            if (
-                delta <= -2
-                and delta % 3 != 0
-                and (delta <= -4 or (pos - 1) in del_cols or (pos + 1) in del_cols)
-                and not ctx.near_benign(pos)
-            ):
-                return True
-    return False
+def _tail_p1_bg(ctx: _BandCtx) -> float:
+    t_cnt = t_tot = 0
+    for s, (b, rl) in ctx.meta.items():
+        if b == "C" and rl >= 6:
+            exp = ctx.exp.get(s) if ctx.exp else None
+            for row in ctx.clean:
+                if (obs := row.get(s)) is not None:
+                    t_tot += 1
+                    is_exp = exp and parent_explained_run_obs(obs, exp, "C", rl, wide_c_tol=True)
+                    if obs - rl == 1 and not is_exp:
+                        t_cnt += 1
+    return (t_cnt + 0.5) / (t_tot + 1.0) if t_tot > 0 else 0.0
 
 
 def _shifted_band_frameshift_hit(ctx: _BandCtx) -> bool:
-    """Detect frameshift mosaics inside a random-unit-shifted flank band via carrier unit delta."""
-    if len(ctx.bounds) < 2:
-        return False
-    if _shifted_ins_del_hit(ctx):
-        return True
-    band_floor = minor_read_floor(len(ctx.clean), ctx.settings)
-    bonf = shifted_bonf_cutoff(
-        len(ctx.clean), len(ctx.meta), SLIPPAGE_SMALL_SHADOW_MAX, SLIPPAGE_SMALL_SHIFTED_BINOM_MAX
-    )
-    for site, idxs in _impure_run_excess(
-        len(ctx.cons),
-        ctx.seqs,
-        ctx.projs,
-        ctx.meta,
-        ctx.clean,
-        ctx.impure,
-        ctx.settings,
-        positive_only=True,
-        binom_cutoff=bonf,
-    ):
-        if (
-            len(idxs) >= band_floor
-            and not ctx.near_benign(site[1])
-            and ctx.delta(site[1], idxs) % 3 != 0
-        ):
-            return True
-    rm_raw = run_minor_sites(ctx.clean, ctx.strands, ctx.meta, ctx.settings, ctx.known, impure=None)
-    for entry in unparented_run_minor_sites(
-        rm_raw, ctx.meta, ctx.clean, ctx.expected_lens, clean_tag=CLEAN
-    ):
-        if (
-            entry["observation"] == CLEAN
-            and entry["minor"] > entry["major"]
-            and (entry["minor"] - entry["major"]) % 3 != 0
-            and not ctx.near_benign(entry["site"][1])
-        ):
-            site = entry["site"]
-            idxs = [i for i, row in enumerate(ctx.clean) if row.get(site) == entry["minor"]]
-            if (delta := ctx.delta(site[1], idxs)) > 0 and delta % 3 != 0:
+    s_set, tail_bg = ctx.settings, _tail_p1_bg(ctx)
+    bonf_t = SLIPPAGE_BINOM_ALPHA / max(1, len(ctx.bounds) - 1)
+    del_cols = {
+        p
+        for (k, p), c in ctx.counts.items()
+        if k == "col"
+        and (t := sum(c.values())) >= SLIPPAGE_MIN_VERIFY_READS
+        and c.get("-", 0) >= minor_read_floor(t, s_set)
+    }
+    for (k, pos), c in ctx.counts.items():
+        if (tot := sum(c.values())) < SLIPPAGE_MIN_VERIFY_READS:
+            continue
+        floor = minor_read_floor(tot, s_set)
+        if k == "ins" and tot - c.get("", 0) >= floor:
+            ne = [(v, n) for v, n in c.items() if v]
+            top_v, top_c = max(ne, key=lambda kv: kv[1])
+            single = max(len(v) for v, _ in ne) == 1
+            if single and top_c < floor:
+                continue
+            key = ("ins", pos)
+            idxs = [
+                i
+                for i, rw in enumerate(ctx.feats)
+                if (rw.get(key, "") == top_v if single else rw.get(key, ""))
+            ]
+            if _pmatch(ctx, pos, idxs):
+                continue
+            d = _delta(ctx, pos, idxs)
+            if d > 0 and d % 3 != 0 and not _near_benign(ctx, pos):
+                ui = unit_idx(ctx.bounds, pos)
+                at_tail = pos <= ctx.bounds[ui] + 1 or pos >= ctx.bounds[ui + 1] - 2
+                stut = at_tail and top_v.strip("C") == "" and d <= 3 and tail_bg > 0.0
+                if not (stut and binom_upper_tail(len(idxs), tot, tail_bg) > bonf_t):
+                    return True
+        elif k == "col" and pos in del_cols:
+            idxs = [i for i, rw in enumerate(ctx.feats) if rw.get(("col", pos)) == "-"]
+            d = _delta(ctx, pos, idxs, exclude_tail=True)
+            adj = d <= -4 or (pos - 1) in del_cols or (pos + 1) in del_cols
+            ok_d = d <= -2 and d % 3 != 0 and adj
+            if ok_d and not _near_benign(ctx, pos) and not _pmatch(ctx, pos, idxs):
                 return True
-
-    def _share(s: Site, r: int, o: int) -> float | None:
-        return length_aware_share_bound(
-            ctx.clean,
-            ctx.strands,
-            ctx.meta,
-            s,
-            (r, o),
-            ctx.settings.phase_run_minor_alpha,
-            ctx.settings,
-        )
-
-    for site, idxs in shifted_clean_run_candidates(
-        ctx.meta,
-        ctx.clean,
-        ctx.settings,
-        binom_cutoff=bonf,
-        expected_lens=ctx.expected_lens,
-        share_bound_fn=_share,
-        relax_alpha_min_reads=SLIPPAGE_RELAX_ALPHA_MIN_READS,
-        strong_ratio=SLIPPAGE_RUN_MINOR_STRONG_RATIO,
-    ):
-        if (
-            not ctx.near_benign(site[1])
-            and (delta := ctx.delta(site[1], idxs)) > 0
-            and delta % 3 != 0
-        ):
-            return True
-    return ctx.window_hit()
-
-
-def _scan_col_ins(ctx: _BandCtx) -> tuple[int, int, bool]:
-    gap_af, g_cols = (
-        ctx.settings.phase_gap_af_factor * ctx.settings.het_af_min,
-        gap_cols(ctx.counts, ctx.settings, 1),
+    bf = minor_read_floor(len(ctx.clean), s_set)
+    sh_a = max(SLIPPAGE_BINOM_ALPHA / max(1, len(ctx.meta)), SLIPPAGE_SMALL_SHIFTED_BINOM_MAX)
+    sh_b = sh_a if len(ctx.clean) < SLIPPAGE_SMALL_SHADOW_MAX else None
+    sq, pr, mt, cl, im = ctx.seqs, ctx.projs, ctx.meta, ctx.clean, ctx.impure
+    imp = _impure_run_excess(
+        len(ctx.cons),
+        sq,
+        pr,
+        mt,
+        cl,
+        im,
+        s_set,
+        cons=ctx.cons,
+        positive_only=True,
+        binom_cutoff=sh_b,
     )
-    col_hits = unparented = 0
+    for s, idxs in imp:
+        ok_i = len(idxs) >= bf and not _near_benign(ctx, s[1]) and not _pmatch(ctx, s[1], idxs)
+        if ok_i and (d := _delta(ctx, s[1], idxs)) > 0 and d % 3 != 0:
+            return True
+    if mt:
+        rm_raw = run_minor_sites(cl, ctx.strands, mt, s_set, ctx.known, impure=None)
+        for rm in unparented_run_minor_sites(rm_raw, mt, cl, ctx.exp, clean_tag=CLEAN):
+            s, dm = rm["site"], rm["minor"] - rm["major"]
+            if (
+                rm["observation"] == CLEAN
+                and dm > 0
+                and dm % 3 != 0
+                and not _near_benign(ctx, s[1])
+            ):
+                idxs = [i for i, rw in enumerate(cl) if rw.get(s) == rm["minor"]]
+                if (d := _delta(ctx, s[1], idxs)) > 0 and d % 3 != 0:
+                    return True
+    wf, win = min(bf, s_set.phase_min_minor_reads), s_set.phase_run_bg_window
+    cl_ex = _clean_run_excess(
+        mt, cl, s_set, binom_cutoff=sh_b, expected_lens=ctx.exp, strands=ctx.strands
+    )
+    for s, rl, ol, rate, bg in cl_ex:
+        if ol <= rl or (ol - rl) % 3 == 0 or _near_benign(ctx, s[1]):
+            continue
+        is_w = ol - rl > win
+        idxs = [
+            i
+            for i, rw in enumerate(cl)
+            if (o := rw.get(s)) is not None and (o - rl > win if is_w else o == ol)
+        ]
+        if len(idxs) < (wf if is_w else bf):
+            continue
+        if len(cl) >= 30 and not is_w:
+            a_rm, sh_m = s_set.phase_run_minor_alpha, s_set.phase_run_minor_min_share
+            bnd = length_aware_share_bound(cl, ctx.strands, mt, s, (rl, ol), a_rm, s_set)
+            if (bnd is None or bnd < sh_m) and rate < SLIPPAGE_RUN_MINOR_STRONG_RATIO * max(
+                bg, 0.02
+            ):
+                continue
+        if (d := _delta(ctx, s[1], idxs)) > 0 and d % 3 != 0:
+            return True
+    wins = ctx.pm.inherited_long_windows if ctx.pm is not None else ()
+    return bool(wins) and inherited_long_window_excess(
+        wins, None, mt, cl, ctx.exp, s_set, seqs=sq, projs=pr, bounds=ctx.bounds
+    )
+
+
+def _scan_normal_col_ins(ctx: _BandCtx) -> tuple[int, int, bool]:
+    col_hits = unp = 0
     ins_hit = False
-    for (kind, pos), c in ctx.counts.items():
+    gap_af = ctx.settings.phase_gap_af_factor * ctx.settings.het_af_min
+    gc, ins_by_v = set(), Counter[str]()
+    ins_tot = n_ins = 0
+    for (k, pos), c in ctx.counts.items():
+        if k == "col":
+            t = sum(c.values())
+            if t > 0 and c.get("-", 0) >= minor_read_floor(t, ctx.settings):
+                gc.add(pos)
+        elif k == "ins":
+            n_ins, ins_tot = n_ins + 1, ins_tot + sum(c.values())
+            ins_by_v.update({v: n for v, n in c.items() if v})
+    p1_gaps: dict[int, set[int]] = {}
+    ins_a = _BINOM_ALPHA / max(1, n_ins)
+    for (k, pos), c in ctx.counts.items():
         if not (tot := sum(c.values())):
             continue
         req = minor_read_floor(tot, ctx.settings)
-        if kind == "col":
-            iso = (pos - 1) not in g_cols and (pos + 1) not in g_cols
-            if (
-                found := col_candidate_minor(
-                    ctx.cons[pos], c, tot, req, ctx.settings.qc_residual_af, gap_af, iso
-                )
-            ) is not None:
-                base, is_iso = found
-                col_hits += 1
-                idxs = [i for i, row in enumerate(ctx.feats) if row.get(("col", pos)) == base]
-                if is_iso or base == "-" or not ctx.parent_match(pos, idxs):
-                    unparented += 1
-        elif (
-            kind == "ins"
-            and tot - c.get("", 0) >= req
-            and (info := ins_carrier_info(ctx.feats, c, pos, req)) is not None
-            and not ctx.parent_match(pos, info[1])
-        ):
-            ins_hit = True
-    return col_hits, unparented, ins_hit
+        p1r = max(_MIN_RUN_SITES_READS, math.ceil(_P1_RARE_AF_MIN * tot))
+        if k == "ins":
+            if ins_hit or (ne := tot - c.get("", 0)) < p1r or _near_benign(ctx, pos):
+                continue
+            if not _pmatch(ctx, pos, [i for i, rw in enumerate(ctx.feats) if rw.get(("ins", pos))]):
+                items = [(v, n) for v, n in c.items() if v]
+                if ne >= req and (
+                    max(len(v) for v, _ in items) > 1 or max(n for _, n in items) >= req
+                ):
+                    ins_hit = True
+                else:
+                    for v, n in items:
+                        bg_i = (ins_by_v[v] - n + 0.5) / max(1.0, ins_tot - tot + 1.0)
+                        if (
+                            n >= p1r
+                            and len(v) % 3 != 0
+                            and binom_rate_exceeds(
+                                n, tot, bg_i, _RUN_MINOR_MIN_RATIO, _P1_RARE_AF_MIN, ins_a
+                            )
+                        ):
+                            ins_hit = True
+                            break
+        elif k == "col":
+            ref_b = ctx.cons[pos]
+            alt_sum = sum(v for b, v in c.items() if b != ref_b)
+            if c.get("-", 0) >= p1r and alt_sum >= p1r and not _near_benign(ctx, pos):
+                g_idxs = [i for i, rw in enumerate(ctx.feats) if rw.get(("col", pos)) == "-"]
+                if not _pmatch(ctx, pos, g_idxs):
+                    p1_gaps[pos] = set(g_idxs)
+            for base, cnt in c.most_common():
+                if base == ref_b:
+                    continue
+                if base == "-" and (pos - 1) not in gc and (pos + 1) not in gc:
+                    if cnt >= req and cnt / tot >= gap_af:
+                        col_hits, unp = col_hits + 1, unp + 1
+                elif cnt / tot >= ctx.settings.qc_residual_af or cnt >= req:
+                    col_hits += 1
+                    c_idxs = [i for i, rw in enumerate(ctx.feats) if rw.get(("col", pos)) == base]
+                    if base == "-" or not _pmatch(ctx, pos, c_idxs):
+                        unp += 1
+                break
+    if not ins_hit and len(p1_gaps) >= 2:
+        sg = sorted(p1_gaps)
+        for idx_g, p1 in enumerate(sg):
+            req_s = max(
+                _MIN_RUN_SITES_READS, math.ceil(_P1_AF_MIN * sum(ctx.counts[("col", p1)].values()))
+            )
+            for p2 in sg[idx_g + 1 :]:
+                ok_g = p2 - p1 <= 5 and len(sh := sorted(p1_gaps[p1] & p1_gaps[p2])) >= req_s
+                if ok_g and abs(d := _delta(ctx, p1, sh)) >= 2 and d % 3 != 0:
+                    return col_hits, unp, True
+    return col_hits, unp, ins_hit
 
 
 def shadow_heterogeneity(
@@ -486,90 +482,68 @@ def shadow_heterogeneity(
     check_modal_drift: bool = False,
     seed_offset: int = 0,
 ) -> ShadowHet:
-    """Single-pass heterogeneity check reusing ``phase_sites.features`` and ``run_minor_sites``."""
-    if not reads:
-        return ShadowHet(0, False)
+    """Assess single-pass heterogeneity over ``reads`` aligned against ``cons``."""
+    if not reads or not cons:
+        return ShadowHet(0, True)
     ordered = sorted(reads, key=lambda sp: (sp.name, sp.seq))
     cap = min(settings.phase_max_site_reads, len(ordered))
-    sampled = (
-        ordered
-        if len(ordered) <= cap
-        else random.Random(settings.seed + seed_offset).sample(ordered, cap)
-    )
+    rng = random.Random(settings.seed + seed_offset)
+    sampled = ordered if len(ordered) <= cap else rng.sample(ordered, cap)
     seqs, strands = [sp.seq for sp in sampled], [sp.strand for sp in sampled]
     clean: list[dict[Site, int]] = []
     impure: list[dict[Site, int]] = []
     projs: list[Columns] = []
     feats, meta = features(cons, seqs, settings, clean=clean, impure=impure, projections=projs)
-    counts, bounds = site_counts(feats), unit_bounds(cons, repeat_seqs, unit_bp)
-    site_units = {s: _unit_idx(bounds, s[1]) for s in meta}
-    expected_lens = (
-        expected_run_lens_map(
-            cons,
-            bounds,
-            site_units,
-            meta,
-            parent_model.allowed_units,
-            settings.phase_run_min_len,
-            _runs,
-        )
-        if parent_model is not None
-        else {}
-    )
     known_ev = known if known is not None else KnownEventSites()
-    sh_settings = effective_shadow_settings(
-        settings,
-        len(sampled),
-        len(meta),
-        relax_min_reads=SLIPPAGE_RELAX_ALPHA_MIN_READS,
-        relax_alpha=SLIPPAGE_RUN_MINOR_ALPHA,
-    )
+    bounds = unit_bounds(cons, repeat_seqs, unit_bp)
+    pm, min_r = parent_model, settings.phase_run_min_len
+    exp = expected_run_lens_map(cons, bounds, meta, pm.allowed_units, min_r) if pm and meta else {}
+    a_s = settings.phase_run_minor_alpha
+    sh_a = a_s / max(1, len(meta)) if len(sampled) < 30 else max(a_s, SLIPPAGE_RUN_MINOR_ALPHA)
+    sh_s = settings if sh_a == a_s else replace(settings, phase_run_minor_alpha=sh_a)
     ctx = _BandCtx(
         cons,
         seqs,
         projs,
         strands,
         feats,
-        counts,
+        site_counts(feats),
         meta,
         clean,
         impure,
-        sh_settings,
+        sh_s,
         unit_bp,
         known_ev,
         bounds,
         benign_repeats or set(),
-        parent_model,
-        expected_lens,
+        pm,
+        exp,
     )
-    col_hits, unparented, ins_hit = _scan_col_ins(ctx)
+    col_hits, unp, ins_hit = _scan_normal_col_ins(ctx)
     if allow_col_snps and col_hits > 2:
-        return ShadowHet(
-            col_hits,
-            len(sampled) >= SLIPPAGE_MIN_VERIFY_READS and _shifted_band_frameshift_hit(ctx),
-        )
-    if (not allow_col_snps and unparented > 0) or ins_hit:
+        sh_f = len(sampled) >= SLIPPAGE_MIN_VERIFY_READS and _shifted_band_frameshift_hit(ctx)
+        return ShadowHet(col_hits, sh_f)
+    if (not allow_col_snps and unp > 0) or ins_hit:
         return ShadowHet(col_hits, True)
     if not meta:
         return ShadowHet(col_hits, False)
     if len(sampled) >= settings.phase_min_minor_reads:
-        rm_raw = run_minor_sites(clean, strands, meta, sh_settings, known_ev, impure=impure)
-        for rm in unparented_run_minor_sites(rm_raw, meta, clean, expected_lens, clean_tag=CLEAN):
-            if rm["observation"] == CLEAN or not ctx.parent_match(
-                rm["site"][1], [i for i, r in enumerate(impure) if rm["site"] in r]
-            ):
+        rm_raw = run_minor_sites(clean, strands, meta, sh_s, known_ev, impure=impure)
+        for rm in unparented_run_minor_sites(rm_raw, meta, clean, exp, clean_tag=CLEAN):
+            idxs = [i for i, r in enumerate(impure) if rm["site"] in r]
+            if rm["observation"] == CLEAN or not _pmatch(ctx, rm["site"][1], idxs):
                 return ShadowHet(col_hits, True)
+    md = check_modal_drift
+    cl_args = (meta, clean, settings)
     if _clean_run_excess(
-        meta,
-        clean,
-        settings,
-        wide_only_above=SLIPPAGE_RELAX_ALPHA_MIN_READS,
-        expected_lens=expected_lens,
-        strands=strands,
-        check_modal_drift=check_modal_drift,
+        *cl_args, wide_only_above=30, expected_lens=exp, strands=strands, check_modal_drift=md
     ):
         return ShadowHet(col_hits, True)
-    for site, idxs in _impure_run_excess(len(cons), seqs, projs, meta, clean, impure, settings):
-        if not ctx.parent_match(site[1], idxs):
-            return ShadowHet(col_hits, True)
-    return ShadowHet(col_hits, ctx.window_hit())
+    imp_hits = _impure_run_excess(len(cons), seqs, projs, meta, clean, impure, settings, cons=cons)
+    if any(not _pmatch(ctx, s[1], idxs) for s, idxs in imp_hits):
+        return ShadowHet(col_hits, True)
+    wins = pm.inherited_long_windows if pm is not None else ()
+    w_hit = bool(wins) and inherited_long_window_excess(
+        wins, None, meta, clean, exp, settings, seqs=seqs, projs=projs, bounds=bounds
+    )
+    return ShadowHet(col_hits, w_hit)

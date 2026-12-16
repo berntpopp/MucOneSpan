@@ -109,12 +109,14 @@ def test_pooled_loo_bg_and_table_and_slippage_qc_reexports() -> None:
 
 
 def test_unit_shift_combinatorics_and_2skip_template() -> None:
+    from muc_one_span.hybrid import slippage_parent
+
     units = ["P0", "P1", "U0", "U1", "U2", "U3", "U4", "Q0", "Q1"]
-    flex = stats.flex_unit_indices(["P0", "P1", "AAAA", "BBBB", "CCCC", "Q0", "Q1"], 2, 4)
+    flex = slippage_parent.flex_unit_indices(["P0", "P1", "AAAA", "BBBB", "CCCC", "Q0", "Q1"], 2, 4)
     assert flex == [2, 3, 4]
 
     allowed_m1: dict[int, set[str]] = {r: set() for r in range(8)}
-    assert stats.add_allowed_unit_shifts(allowed_m1, units, [2, 3, 4, 5, 6], -1, 8)
+    assert slippage_parent.add_allowed_unit_shifts(allowed_m1, units, [2, 3, 4, 5, 6], -1, 8)
     assert allowed_m1[2] == {"U0", "U1"}
     assert allowed_m1[0] == {"P0"}
 
@@ -122,18 +124,20 @@ def test_unit_shift_combinatorics_and_2skip_template() -> None:
     u_parent = ["P0", "P1", "U0", "U1", "U2", "U3", "U4", "Q0", "Q1"]
     s_noncontig = ["P0", "P1", "U0", "U2", "U4", "Q0", "Q1"]
     assert (
-        stats.best_parent_unit_template(s_noncontig, u_parent, -2, [2, 3, 4, 5, 6]) == s_noncontig
+        slippage_parent.best_parent_unit_template(s_noncontig, u_parent, -2, [2, 3, 4, 5, 6])
+        == s_noncontig
     )
-    assert stats.best_parent_unit_template(
+    assert slippage_parent.best_parent_unit_template(
         ["P0", "P1", "U0", "U0", "U1", "Q0", "Q1"], ["P0", "P1", "U0", "U1", "Q0", "Q1"], 1, [2, 3]
     ) == ["P0", "P1", "U0", "U0", "U1", "Q0", "Q1"]
-    assert stats.merge_shift_windows([[4], [4, 9]], [(3, 4), (4, 5), (8, 9)], -1) == (
+    assert slippage_parent.merge_shift_windows([[4], [4, 9]], [(3, 4), (4, 5), (8, 9)], -1) == (
         (3, 5, 1, 1),
         (8, 9, 0, 1),
     )
 
 
 def test_inherited_long_window_excess_catches_excess_and_missing_long_runs() -> None:
+    from muc_one_span.hybrid import slippage_parent
     from muc_one_span.settings import HybridSettings
 
     s = HybridSettings()
@@ -149,11 +153,11 @@ def test_inherited_long_window_excess_catches_excess_and_missing_long_runs() -> 
         + [{s15: 8, s5: 7} for _ in range(9)]
     )
     extra = {16: set(range(30, 60))}
-    assert stats.inherited_long_window_excess(
+    assert slippage_parent.inherited_long_window_excess(
         ((15, 16, 1, 1),), site_units, meta, clean, exp, s, extra_long_reads=extra
     )
     # Without the 9 double-C8 reads, pure parent shift (max 1 per read) passes cleanly.
-    assert not stats.inherited_long_window_excess(
+    assert not slippage_parent.inherited_long_window_excess(
         ((15, 16, 1, 1),),
         site_units,
         meta,
@@ -164,6 +168,30 @@ def test_inherited_long_window_excess_catches_excess_and_missing_long_runs() -> 
     )
     # Missing inherited C8/C10 (min_long=1, >=80% have 0 long runs) is flagged.
     clean_missing = [{s15: 7, s5: 7} for _ in range(50)]
-    assert stats.inherited_long_window_excess(
+    assert slippage_parent.inherited_long_window_excess(
         ((15, 16, 1, 1),), site_units, meta, clean_missing, exp, s
+    )
+
+
+def test_plus1_unit_shift_and_parent_unit_match_c8_carryover_block() -> None:
+    """+1u add_allowed_unit_shifts safely extends to target_u=len(u)+1; C8 carryover blocks match."""
+    from muc_one_span.hybrid import slippage_parent
+    from muc_one_span.hybrid.align import global_columns
+
+    units = ["P0", "P1", "AAAA", "BBBB", "Q0", "Q1"]
+    allowed_p1: dict[int, set[str]] = {r: set() for r in range(7)}
+    assert slippage_parent.add_allowed_unit_shifts(allowed_p1, units, [2, 3], 1, 7)
+    assert allowed_p1[6] == {"Q1"}
+
+    u_c7 = "A" * 10 + "CCCCCCC" + "G" * 13
+    u_c8 = "A" * 10 + "CCCCCCCC" + "G" * 12
+    u_alt = "T" * 10 + "CCCCCCC" + "G" * 13
+    pm = slippage_parent.ParentSlippageModel({0: frozenset({u_c7, u_alt})}, ())
+    projs = [global_columns(u_c8, u_c7) for _ in range(6)]
+    assert not slippage_parent.parent_unit_match(
+        u_c7, [u_c8] * 6, projs, ["+", "-"] * 3, [0, len(u_c7)], pm, 5, list(range(6))
+    )
+    projs_ok = [global_columns(u_alt, u_c7) for _ in range(6)]
+    assert slippage_parent.parent_unit_match(
+        u_c7, [u_alt] * 6, projs_ok, ["+", "-"] * 3, [0, len(u_c7)], pm, 5, list(range(6))
     )

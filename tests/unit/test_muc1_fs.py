@@ -493,3 +493,14 @@ def test_compound_cis_short_flank_and_single_plus_benign_edges(rd: RepeatDiction
     assert cls_benign["muc1_fs"]["cis_indel_count"] == 1
     assert cls_benign["compound_muc1_fs"] is False
     assert cls_benign["compound_frameshift_review"] is False
+
+
+def test_muc1_fs_summary_reexports_match_module() -> None:
+    import muc_one_span.muc1_fs_summary as summary_mod
+
+    assert muc1_fs_mod.summarize_diploid_frameshift is summary_mod.summarize_diploid_frameshift
+    assert muc1_fs_mod.summarize_summary_muc1_fs is summary_mod.summarize_summary_muc1_fs
+    assert muc1_fs_mod.exploratory_stratum_780 is summary_mod.exploratory_stratum_780
+    assert muc1_fs_mod.reading_frame_shift_label is summary_mod.reading_frame_shift_label
+    assert muc1_fs_mod.EXPLORATORY_PROGNOSIS_NOTE is summary_mod.EXPLORATORY_PROGNOSIS_NOTE
+    assert muc1_fs_mod.OUAHMANE_EXPLORATORY_CUTOFF_AA is summary_mod.OUAHMANE_EXPLORATORY_CUTOFF_AA

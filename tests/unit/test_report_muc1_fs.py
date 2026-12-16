@@ -322,7 +322,8 @@ def test_report_renders_when_ptc_offset_is_none_or_short_right_flank(tmp_path) -
         summary_short, tmp_path / "short_flank.html", repeat_dict=short_rd
     ).read_text()
     assert "short right flank" in html_short
-    assert "Unassessable (short right flank)" in html_short
+    assert html_short.count("Unassessable (short right flank)") == 2
+    assert "Non-MUC1-fs" not in html_short
 
 
 def test_report_renders_compound_cis_frameshift_without_contradiction(tmp_path) -> None:
