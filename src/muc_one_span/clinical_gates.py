@@ -6,6 +6,8 @@ Missing evidence is never treated as support.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from muc_one_span.settings import DEFAULT_SETTINGS
@@ -105,6 +107,15 @@ def mutation_blockers(mutation: dict[str, Any]) -> list[str]:
         and mutation.get("produces_muc1_fs") is not True
     ):
         blockers.append("does not produce canonical Exon-2 MUC1-fs protein")
+    if mutation.get("compound_muc1_fs") is True:
+        blockers.append(
+            "compound cis MUC1-fs frameshift (multiple non-+1 mod 3 indels in cis; "
+            "clinical review required)"
+        )
+    elif mutation.get("compound_frameshift_review") is True:
+        blockers.append(
+            "multiple frameshift indels detected in cis (compound frameshift review required)"
+        )
     if mutation.get("template_match") is not True or not mutation.get("mutation_name"):
         blockers.append("event identity not established (no exact dictionary template)")
     if mutation.get("localization_status") == "ambiguous":
@@ -122,6 +133,137 @@ def mutation_blockers(mutation: dict[str, Any]) -> list[str]:
                 f"no explicit sequence-level support ({status or 'status unavailable'})"
             )
     return blockers
+
+
+def inherit_allele_muc1_fs(
+    mut_copy: dict[str, Any], allele_muc1_fs: Mapping[str, Any] | None
+) -> None:
+    """Inherit allele-level Exon-2 MUC1-fs flags onto frameshift mutation records."""
+    if allele_muc1_fs is None or mut_copy.get("frameshift") is not True:
+        return
+    if (
+        "premature_stop_before_canonical_ptc" not in mut_copy
+        and allele_muc1_fs.get("premature_stop_before_canonical_ptc") is True
+    ):
+        mut_copy["premature_stop_before_canonical_ptc"] = True
+    if "reading_frame_shift" not in mut_copy and isinstance(
+        allele_muc1_fs.get("reading_frame_shift"), str
+    ):
+        mut_copy["reading_frame_shift"] = allele_muc1_fs["reading_frame_shift"]
+    if "produces_muc1_fs" not in mut_copy and isinstance(
+        allele_muc1_fs.get("produces_muc1_fs"), bool
+    ):
+        mut_copy["produces_muc1_fs"] = allele_muc1_fs["produces_muc1_fs"]
+    if "compound_muc1_fs" not in mut_copy and isinstance(
+        allele_muc1_fs.get("compound_muc1_fs"), bool
+    ):
+        mut_copy["compound_muc1_fs"] = allele_muc1_fs["compound_muc1_fs"]
+    if "compound_frameshift_review" not in mut_copy and isinstance(
+        allele_muc1_fs.get("compound_frameshift_review"), bool
+    ):
+        mut_copy["compound_frameshift_review"] = allele_muc1_fs["compound_frameshift_review"]
+
+
+def _compound_flags(obj: Any) -> tuple[bool, bool]:
+    if not isinstance(obj, Mapping):
+        return False, False
+    comp_fs = obj.get("compound_muc1_fs") is True
+    comp_rev = obj.get("compound_frameshift_review") is True or comp_fs
+    return comp_fs, comp_rev
+
+
+def compound_frameshift_reasons(
+    summary: Mapping[str, Any],
+    muc1_fs_summary: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Return fail-closed reasons when any allele or summary flags compound cis frameshift."""
+    flagged: dict[str, bool] = {}
+
+    def _record(allele_key: str, comp_fs: bool, comp_rev: bool) -> None:
+        if comp_rev:
+            flagged[allele_key] = flagged.get(allele_key, False) or comp_fs
+
+    classifications = summary.get("classifications")
+    if isinstance(classifications, Mapping):
+        for akey in sorted(classifications):
+            acls = classifications[akey]
+            if not isinstance(acls, Mapping):
+                continue
+            _record(str(akey), *_compound_flags(acls))
+            _record(str(akey), *_compound_flags(acls.get("muc1_fs")))
+            muts = acls.get("mutations") or acls.get("mutations_detected")
+            if isinstance(muts, Sequence) and not isinstance(muts, (str, bytes)):
+                for mut in muts:
+                    _record(str(akey), *_compound_flags(mut))
+
+    alleles = summary.get("alleles")
+    if isinstance(alleles, Mapping):
+        for akey in sorted(alleles):
+            a_info = alleles[akey]
+            if not isinstance(a_info, Mapping):
+                continue
+            _record(str(akey), *_compound_flags(a_info))
+            _record(str(akey), *_compound_flags(a_info.get("muc1_fs")))
+
+    if isinstance(muc1_fs_summary, Mapping):
+        mfs_alleles = muc1_fs_summary.get("alleles")
+        if isinstance(mfs_alleles, Mapping):
+            for akey in sorted(mfs_alleles):
+                _record(str(akey), *_compound_flags(mfs_alleles[akey]))
+        sum_fs, sum_rev = _compound_flags(muc1_fs_summary)
+        if sum_rev and not flagged:
+            primary = muc1_fs_summary.get("primary_allele")
+            key = str(primary) if isinstance(primary, str) and primary else "Sample"
+            _record(key, sum_fs, sum_rev)
+
+    reasons: list[str] = []
+    for key, comp_fs in flagged.items():
+        label = key.replace("_", " ").title() if key != "Sample" else "Sample"
+        if comp_fs:
+            reasons.append(
+                f"{label}: Compound cis MUC1-fs frameshift (+1 mod 3 from multiple "
+                "non-+1 mod 3 indels in cis; clinical review required)."
+            )
+        else:
+            reasons.append(
+                f"{label}: Multiple frameshift indels detected in cis "
+                "(compound frameshift review required)."
+            )
+    return reasons
+
+
+def genomic_stoichiometry_warnings(summary: Mapping[str, Any]) -> list[str]:
+    """Return warning caveats when ``hybrid.genomic_stoichiometry_skew.warning`` is True."""
+    hybrid = summary.get("hybrid")
+    if not isinstance(hybrid, Mapping):
+        return []
+    skew = hybrid.get("genomic_stoichiometry_skew")
+    if not isinstance(skew, Mapping) or skew.get("warning") is not True:
+        return []
+    ratio = skew.get("ratio")
+    threshold = skew.get("threshold")
+    allele_reads = skew.get("allele_reads")
+    parts: list[str] = []
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and math.isfinite(ratio):
+        if (
+            isinstance(threshold, (int, float))
+            and not isinstance(threshold, bool)
+            and math.isfinite(threshold)
+        ):
+            parts.append(f"ratio {ratio:.2f}:1 exceeds threshold {threshold:.2f}:1")
+        else:
+            parts.append(f"ratio {ratio:.2f}:1")
+    if (
+        isinstance(allele_reads, Sequence)
+        and not isinstance(allele_reads, (str, bytes))
+        and len(allele_reads) >= 2
+    ):
+        parts.append(f"allele reads {allele_reads[0]} vs {allele_reads[1]}")
+    detail = f" ({'; '.join(parts)})" if parts else ""
+    return [
+        f"Quality caveat: Genomic diploid stoichiometry skew warning{detail}; "
+        "interpret for possible allelic imbalance, mosaicism, or sample mixture."
+    ]
 
 
 def depth_assessed(alleles: list[Any]) -> bool:
