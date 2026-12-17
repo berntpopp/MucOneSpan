@@ -17,6 +17,7 @@ from muc_one_span.clinical_gates import (
 )
 from muc_one_span.config import apply_mutation, load_repeat_dictionary
 from muc_one_span.hybrid.stats import clopper_pearson_ci
+from muc_one_span.muc1_fs_summary import summarize_summary_muc1_fs
 from muc_one_span.pipeline_tail import finish_run
 from muc_one_span.report import compute_clinical_decision, generate_report
 from muc_one_span.settings import DEFAULT_SETTINGS
@@ -42,7 +43,11 @@ def _allele_dict(length: int = 45, reads: int = 200, **overrides: Any) -> dict[s
     }
 
 
-def _resolved_summary(*, mutations_a1: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def _resolved_summary(
+    *,
+    mutations_a1: list[dict[str, Any]] | None = None,
+    mutations_a2: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     return {
         "run_status": {"status": "completed"},
         "alleles": {
@@ -52,7 +57,7 @@ def _resolved_summary(*, mutations_a1: list[dict[str, Any]] | None = None) -> di
         },
         "classifications": {
             "allele_1": {"mutations": mutations_a1 or [], "ambiguous_bases": 0},
-            "allele_2": {"mutations": [], "ambiguous_bases": 0},
+            "allele_2": {"mutations": mutations_a2 or [], "ambiguous_bases": 0},
         },
     }
 
@@ -70,6 +75,21 @@ def _dupc_mut(alt: int = 180, n: int = 200) -> dict[str, Any]:
     }
 
 
+def _run_minor_site(
+    allele: str, k: int, n: int, plus: int, minus: int, **extra: Any
+) -> dict[str, Any]:
+    return {
+        "allele": allele,
+        "major": 7,
+        "minor": 8,
+        "plus_reads": plus,
+        "minus_reads": minus,
+        "minor_reads": k,
+        "n": n,
+        **extra,
+    }
+
+
 def _binomial_draw(rng: random.Random, n: int, p: float) -> int:
     return sum(1 for _ in range(n) if rng.random() < p)
 
@@ -80,19 +100,17 @@ def test_extract_run_minor_flank_subclone_and_unconfirmed_run_site() -> None:
     summary["hybrid"] = {
         "unit_bp": 60,
         "unresolved_sites": [
-            {
-                "basis": "run_minor",
-                "allele": "allele_1",
-                "site": ("run", 14 * 60),
-                "major": 7,
-                "minor": 8,
-                "plus_reads": 12,
-                "minus_reads": 13,
-                "minor_reads": 25,
-                "n": 200,
-                "share": 0.145,
-                "share_lower_bound": 0.095,
-            },
+            _run_minor_site(
+                "allele_1",
+                25,
+                200,
+                12,
+                13,
+                basis="run_minor",
+                site=("run", 14 * 60),
+                share=0.145,
+                share_lower_bound=0.095,
+            ),
             {
                 "source": "unconfirmed_run_site",
                 "repeat": 22,
@@ -127,39 +145,29 @@ def test_extract_run_minor_flank_subclone_and_unconfirmed_run_site() -> None:
     assert set(by_src) == {"run_minor", "flank_subclone", "unconfirmed_run_site"}
 
     rm = by_src["run_minor"]
-    assert rm["allele"] == "allele_1"
-    assert rm["repeat_unit_1based"] == 15
-    assert rm["plus_reads"] == 12
-    assert rm["minus_reads"] == 13
-    assert rm["minor_reads"] == 25
-    assert rm["total_reads"] == 200
+    lo_rm, hi_rm = clopper_pearson_ci(25, 200, alpha=0.05)
+    assert rm["allele"] == "allele_1" and rm["repeat_unit_1based"] == 15
+    assert (rm["plus_reads"], rm["minus_reads"]) == (12, 13)
+    assert (rm["minor_reads"], rm["total_reads"]) == (25, 200)
     assert rm["stutter_deconvolved_share"] == 0.145
     assert rm["vaf_point_estimate"] == round(25 / 200, 4)
-    lo_rm, hi_rm = clopper_pearson_ci(25, 200, alpha=0.05)
-    assert rm["vaf_ci95_low"] == round(lo_rm, 4)
-    assert rm["vaf_ci95_high"] == round(hi_rm, 4)
+    assert (rm["vaf_ci95_low"], rm["vaf_ci95_high"]) == (round(lo_rm, 4), round(hi_rm, 4))
     assert rm["vaf_ci95_low"] <= rm["vaf_point_estimate"] <= rm["vaf_ci95_high"]
     assert rm["exploratory_research_use_only"] is True
 
     fs = by_src["flank_subclone"]
-    assert fs["allele"] == "allele_1"  # uniquely matched via parent_units=45
-    assert fs["repeat_unit_1based"] == 18
-    assert fs["plus_reads"] == 14
-    assert fs["minus_reads"] == 16
-    assert fs["minor_reads"] == 30
-    assert fs["total_reads"] == 230  # parent_support (200) + minor_reads (30)
-    assert fs["stutter_deconvolved_share"] == 0.14
     lo_fs, hi_fs = clopper_pearson_ci(30, 230, alpha=0.05)
-    assert fs["vaf_ci95_low"] == round(lo_fs, 4)
-    assert fs["vaf_ci95_high"] == round(hi_fs, 4)
+    assert fs["allele"] == "allele_1" and fs["repeat_unit_1based"] == 18
+    assert (fs["plus_reads"], fs["minus_reads"]) == (14, 16)
+    assert (fs["minor_reads"], fs["total_reads"]) == (30, 230)
+    assert fs["stutter_deconvolved_share"] == 0.14
+    assert (fs["vaf_ci95_low"], fs["vaf_ci95_high"]) == (round(lo_fs, 4), round(hi_fs, 4))
     assert fs["vaf_ci95_low"] <= fs["vaf_point_estimate"] <= fs["vaf_ci95_high"]
 
     urs = by_src["unconfirmed_run_site"]
     assert urs["repeat_unit_1based"] == 22
-    assert urs["plus_reads"] is None
-    assert urs["minus_reads"] is None
-    assert urs["minor_reads"] == 10
-    assert urs["total_reads"] == 100
+    assert urs["plus_reads"] is None and urs["minus_reads"] is None
+    assert (urs["minor_reads"], urs["total_reads"]) == (10, 100)
     assert urs["stutter_deconvolved_share"] is None
     assert urs["vaf_ci95_low"] <= urs["vaf_point_estimate"] <= urs["vaf_ci95_high"]
 
@@ -234,26 +242,15 @@ def test_clopper_pearson_empirical_coverage_above_95_percent() -> None:
     n_reads = 200
     n_trials = 2000
     ci_cache: dict[int, tuple[float, float]] = {}
+    base_site = {"source": "run_minor", "repeat": 10, "major": 7, "minor": 8, "n": n_reads}
     for true_p in (0.05, 0.10, 0.15, 0.25):
         covered = 0
         for _ in range(n_trials):
             k = _binomial_draw(rng, n_reads, true_p)
             if k not in ci_cache:
-                summary = {
-                    "hybrid": {
-                        "unresolved_sites": [
-                            {
-                                "source": "run_minor",
-                                "repeat": 10,
-                                "major": 7,
-                                "minor": 8,
-                                "minor_reads": k,
-                                "n": n_reads,
-                            }
-                        ]
-                    }
-                }
-                qc = extract_subclonal_qc(summary)
+                qc = extract_subclonal_qc(
+                    {"hybrid": {"unresolved_sites": [{**base_site, "minor_reads": k}]}}
+                )
                 if qc is not None:
                     cand = qc["candidates"][0]
                     lo, hi = cand["vaf_ci95_low"], cand["vaf_ci95_high"]
@@ -316,30 +313,26 @@ def test_subclonal_qc_absent_on_clean_negative_and_pathogenic_and_never_leaves_i
     assert dec_pos["state"] == "PATHOGENIC"
     assert dec_pos["subclonal_qc"] is None
 
-    # 3. Invariant: when subclonal_qc is emitted, decision NEVER leaves INCONCLUSIVE
-    forced = _resolved_summary(mutations_a1=[dupc_mut])
-    forced["hybrid"] = {
+    # 3. Subclonal QC emits INCONCLUSIVE without confirmed PATHOGENIC, else suppressed
+    sub_hybrid = {
         "unit_bp": 60,
         "unresolved_sites": [
-            {
-                "basis": "run_minor",
-                "allele": "allele_2",
-                "repeat": 12,
-                "major": 7,
-                "minor": 8,
-                "plus_reads": 6,
-                "minus_reads": 6,
-                "minor_reads": 12,
-                "n": 100,
-            }
+            _run_minor_site("allele_2", 12, 100, 6, 6, basis="run_minor", repeat=12)
         ],
     }
-    dec_forced = compute_clinical_decision(forced)
-    assert dec_forced["state"] == "INCONCLUSIVE"
-    assert dec_forced["subclonal_qc"] is not None
+    dec_sub = compute_clinical_decision({**_resolved_summary(), "hybrid": sub_hybrid})
+    assert dec_sub["state"] == "INCONCLUSIVE" and dec_sub["subclonal_qc"] is not None
     assert any(
-        "Clopper-Pearson CI" in d and "fail-closed INCONCLUSIVE" in d for d in dec_forced["details"]
+        "Clopper-Pearson CI" in d and "fail-closed INCONCLUSIVE" in d for d in dec_sub["details"]
     )
+    pos_sub = {**_resolved_summary(mutations_a1=[dupc_mut]), "hybrid": sub_hybrid}
+    assert extract_subclonal_qc(pos_sub) is None
+    dec_pos_sub = compute_clinical_decision(pos_sub)
+    assert dec_pos_sub["state"] == "PATHOGENIC" and dec_pos_sub["subclonal_qc"] is None
+    low_pos = {**_resolved_summary(mutations_a1=[dupc_mut]), "hybrid": sub_hybrid}
+    low_pos["alleles"]["allele_1"]["depth_status"] = "insufficient"
+    assert extract_subclonal_qc(low_pos) is not None
+    assert compute_clinical_decision(low_pos)["state"] == "INCONCLUSIVE"
 
 
 def test_compound_frameshift_review_blocks_both_negative_and_pathogenic(tmp_path: Path) -> None:
@@ -379,15 +372,7 @@ def test_compound_frameshift_review_blocks_both_negative_and_pathogenic(tmp_path
 
     # 3. End-to-end classify -> compute_clinical_decision -> generate_report on delC + delG in cis
     x = RD.repeats["X"]
-    units = [RD.repeats[s] for s in ["1", "2", "3", "4", "5", *(["X"] * 20), "6", "7", "8", "9"]]
-    units[9] = x[:58] + x[59:]
-    units[14] = x[:25] + x[26:]
-    cls = classify_sequence("".join(units), RD)
-    for mut in cls["mutations_detected"]:
-        mut["read_support"] = {"status": "supported", "alt": 190, "n": 200}
-    summary = _resolved_summary(mutations_a1=cls["mutations_detected"])
-    summary["classifications"]["allele_1"]["structure"] = cls["structure"]
-    summary["classifications"]["allele_1"]["muc1_fs"] = cls["muc1_fs"]
+    summary = _classified_summary({9: x[:58] + x[59:], 14: x[:25] + x[26:]})
     decision = compute_clinical_decision(summary)
     assert decision["state"] == "INCONCLUSIVE"
     html = generate_report(summary, tmp_path / "compound.html", repeat_dict=RD).read_text()
@@ -398,27 +383,25 @@ def test_compound_frameshift_review_blocks_both_negative_and_pathogenic(tmp_path
     # 4. Canonical single dupC + benign insCCC_benign remains PATHOGENIC (100% invariant)
     dupc = apply_mutation(x, RD.mutations["dupC"]["changes"])
     ins_ccc = apply_mutation(x, RD.mutations["insCCC_benign"]["changes"])
-    units_canon = [
-        RD.repeats[s] for s in ["1", "2", "3", "4", "5", *(["X"] * 20), "6", "7", "8", "9"]
-    ]
-    units_canon[9] = dupc
-    units_canon[14] = ins_ccc
-    cls_canon = classify_sequence("".join(units_canon), RD)
-    for mut in cls_canon["mutations_detected"]:
-        mut["read_support"] = {"status": "supported", "alt": 190, "n": 200}
-    s_canon = _resolved_summary(mutations_a1=cls_canon["mutations_detected"])
-    s_canon["classifications"]["allele_1"]["structure"] = cls_canon["structure"]
-    s_canon["classifications"]["allele_1"]["muc1_fs"] = cls_canon["muc1_fs"]
+    s_canon = _classified_summary({9: dupc, 14: ins_ccc})
     assert compute_clinical_decision(s_canon)["state"] == "PATHOGENIC"
 
 
+def _classified_summary(edits: dict[int, str]) -> dict[str, Any]:
+    units = [RD.repeats[s] for s in ["1", "2", "3", "4", "5", *(["X"] * 20), "6", "7", "8", "9"]]
+    for idx, seq in edits.items():
+        units[idx] = seq
+    cls = classify_sequence("".join(units), RD)
+    for mut in cls["mutations_detected"]:
+        mut["read_support"] = {"status": "supported", "alt": 190, "n": 200}
+    summary = _resolved_summary(mutations_a1=cls["mutations_detected"])
+    summary["classifications"]["allele_1"]["structure"] = cls["structure"]
+    summary["classifications"]["allele_1"]["muc1_fs"] = cls["muc1_fs"]
+    return summary
+
+
 def test_genomic_stoichiometry_skew_surfaces_warning(tmp_path: Path) -> None:
-    skew = {
-        "ratio": 4.0,
-        "threshold": 3.0,
-        "allele_reads": [400, 100],
-        "warning": True,
-    }
+    skew = {"ratio": 4.0, "threshold": 3.0, "allele_reads": [400, 100], "warning": True}
     s_neg = _resolved_summary()
     s_neg["hybrid"] = {"assay": "genomic", "genomic_stoichiometry_skew": skew}
     assert genomic_stoichiometry_warnings(s_neg)
@@ -446,15 +429,9 @@ def test_genomic_stoichiometry_skew_surfaces_warning(tmp_path: Path) -> None:
 
 
 def test_rs4072037_passthrough_is_safe_and_leaves_muc1_fs_untouched(tmp_path: Path) -> None:
-    a1_units = [RD.repeats[s] for s in ["1", "2", "3", "4", "5", *(["X"] * 20), "6", "7", "8", "9"]]
-    a1_units[9] = apply_mutation(RD.repeats["X"], RD.mutations["dupC"]["changes"])
-    cls = classify_sequence("".join(a1_units), RD)
-    expected_aa = cls["muc1_fs"]["muc1_fs_translated_aa"]
-    cls["mutations_detected"][0]["read_support"] = {"status": "supported", "alt": 190, "n": 200}
-
-    summary = _resolved_summary(mutations_a1=cls["mutations_detected"])
-    summary["classifications"]["allele_1"]["structure"] = cls["structure"]
-    summary["classifications"]["allele_1"]["muc1_fs"] = cls["muc1_fs"]
+    dupc = apply_mutation(RD.repeats["X"], RD.mutations["dupC"]["changes"])
+    summary = _classified_summary({9: dupc})
+    expected_aa = summary["classifications"]["allele_1"]["muc1_fs"]["muc1_fs_translated_aa"]
     summary["alleles"]["allele_1"]["rs4072037"] = {
         "rs4072037_allele": "G",
         "predicted_n_terminal_isoform": "34_aa",
@@ -501,34 +478,26 @@ def test_pipeline_tail_finish_run_writes_and_omits_subclonal_qc(tmp_path: Path) 
         "engine": "hybrid",
         "unit_bp": 60,
         "unresolved_sites": [
-            {
-                "source": "run_minor",
-                "allele": "allele_1",
-                "repeat": 10,
-                "major": 7,
-                "minor": 8,
-                "plus_reads": 15,
-                "minus_reads": 15,
-                "minor_reads": 30,
-                "n": 250,
-                "share": 0.135,
-            }
+            _run_minor_site("allele_1", 30, 250, 15, 15, source="run_minor", repeat=10, share=0.135)
         ],
+    }
+    common: dict[str, Any] = {
+        "rd": RD,
+        "settings": settings,
+        "consensus_paths": {"allele_1": fa1},
+        "vcf_paths": {},
+        "configuration_record": {},
+        "bam_path": None,
+        "fasta_path": None,
     }
     summary_sub = finish_run(
         out=sub_out,
         input_path="sample.fastq",
-        rd=RD,
-        settings=settings,
         alleles_result=alleles,
-        consensus_paths={"allele_1": fa1},
-        vcf_paths={},
         tool_versions={"edlib": "1.3.9"},
-        configuration_record={},
         report=True,
-        bam_path=None,
-        fasta_path=None,
         extra_summary={"hybrid": hybrid_block},
+        **common,
     )
     assert "subclonal_qc" in summary_sub
     assert summary_sub["subclonal_qc"]["exploratory_research_use_only"] is True
@@ -551,17 +520,11 @@ def test_pipeline_tail_finish_run_writes_and_omits_subclonal_qc(tmp_path: Path) 
         summary_clean = finish_run(
             out=clean_out,
             input_path="clean.fastq",
-            rd=RD,
-            settings=settings,
             alleles_result=alleles_clean,
-            consensus_paths={"allele_1": fa1},
-            vcf_paths={},
             tool_versions={},
-            configuration_record={},
             report=False,
-            bam_path=None,
-            fasta_path=None,
             extra_summary={"hybrid": {"engine": "hybrid", "unit_bp": 60, "rejected_peaks": []}},
+            **common,
         )
     mock_rep.assert_not_called()
     assert "subclonal_qc" not in summary_clean
@@ -618,12 +581,9 @@ def test_subclonal_qc_edge_branches_and_filters() -> None:
         }
     }
     qc_pre = extract_subclonal_qc(pre)
-    assert (
-        qc_pre is not None
-        and qc_pre["candidates"][0]["vaf_ci95_low"]
-        < 0.10
-        < qc_pre["candidates"][0]["vaf_ci95_high"]
-    )
+    assert qc_pre is not None
+    c_pre = qc_pre["candidates"][0]
+    assert c_pre["vaf_ci95_low"] < 0.10 < c_pre["vaf_ci95_high"]
 
     # Summary-level compound_frameshift_review & skew missing-reads branch
     s_sum = _resolved_summary()
@@ -633,3 +593,41 @@ def test_subclonal_qc_edge_branches_and_filters() -> None:
     assert dec["state"] == "INCONCLUSIVE"
     assert any("Allele 2: Multiple frameshift indels" in d for d in dec["details"])
     assert any("4.50:1" in w for w in dec["warnings"])
+
+
+def test_unsupported_polish_artefacts_do_not_veto_confirmed_pathogenic() -> None:
+    comp_flags = {"compound_muc1_fs": True, "compound_frameshift_review": True}
+    mfs_base = {"reading_frame_shift": "+1_mod3", "produces_muc1_fs": True, "total_vntr_units": 39}
+    art_muts = [
+        {
+            "repeat_index": idx,
+            "frameshift": True,
+            "net_indel_bases": -1,
+            "reading_frame_shift": "+1_mod3",
+            "produces_muc1_fs": True,
+            **comp_flags,
+            "read_support": {"status": "not_supported", "alt": 30, "n": 170},
+        }
+        for idx in (23, 37)
+    ]
+    summary = _resolved_summary(mutations_a1=art_muts, mutations_a2=[_dupc_mut()])
+    summary["classifications"]["allele_1"]["muc1_fs"] = {**mfs_base, **comp_flags}
+    summary["classifications"]["allele_2"]["muc1_fs"] = mfs_base
+    mfs = summarize_summary_muc1_fs(summary)
+    assert mfs is not None and mfs["primary_allele"] == "allele_2"
+    assert not mfs["compound_muc1_fs"] and not mfs["compound_frameshift_review"]
+    assert compound_frameshift_reasons(summary, mfs) == []
+    stale = {"compound_frameshift_review": True, "primary_allele": "allele_2"}
+    assert compound_frameshift_reasons(summary, stale) == []
+    assert extract_subclonal_qc(summary) is None
+    dec = compute_clinical_decision(summary)
+    assert dec["state"] == "PATHOGENIC" and dec["subclonal_qc"] is None
+
+    # Non-artefact compound_frameshift_review on allele_1 surfaces as caveat beside dupC
+    summary["classifications"]["allele_1"]["mutations"] = []
+    dec_caveat = compute_clinical_decision(summary)
+    assert dec_caveat["state"] == "PATHOGENIC"
+    assert any(
+        d.startswith("Quality caveat: Allele 1: Compound cis MUC1-fs frameshift")
+        for d in dec_caveat["details"]
+    )
