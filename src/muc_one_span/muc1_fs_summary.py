@@ -151,6 +151,36 @@ def summarize_diploid_frameshift(
     }
 
 
+def _mutation_is_supported(mutation: Mapping[str, Any]) -> bool:
+    rs = mutation.get("read_support")
+    if isinstance(rs, Mapping) and rs.get("status") == "supported":
+        return True
+    if mutation.get("vcf_support") is True:
+        status = mutation.get("vcf_support_status")
+        return status is None or status == "exact_sequence_concordance"
+    return False
+
+
+def _allele_support_profile(acls: Any) -> tuple[bool, bool]:
+    """Return ``(has_supported_mutation, all_not_supported_artefacts)`` for an allele."""
+    if not isinstance(acls, Mapping):
+        return False, False
+    raw_muts = acls.get("mutations") or acls.get("mutations_detected")
+    if not isinstance(raw_muts, Sequence) or isinstance(raw_muts, (str, bytes)):
+        return False, False
+    muts = [m for m in raw_muts if isinstance(m, Mapping)]
+    if not muts:
+        return False, False
+    has_supported = any(_mutation_is_supported(m) for m in muts)
+    all_not_supported = all(
+        isinstance(rs := m.get("read_support"), Mapping)
+        and rs.get("status") == "not_supported"
+        and m.get("vcf_support") is not True
+        for m in muts
+    )
+    return has_supported, all_not_supported
+
+
 def summarize_summary_muc1_fs(summary: Mapping[str, Any]) -> dict[str, Any] | None:
     """Build exploratory sample-level MUC1-fs summary from ``summary["classifications"]``.
 
@@ -169,17 +199,31 @@ def summarize_summary_muc1_fs(summary: Mapping[str, Any]) -> dict[str, Any] | No
     if not allele_fs:
         return None
 
+    profiles = {key: _allele_support_profile(classifications.get(key)) for key in allele_fs}
+
+    def _prefer(group: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
+        return sorted(
+            group,
+            key=lambda item: (0 if profiles[item[0]][0] else 1, 1 if profiles[item[0]][1] else 0),
+        )
+
     entries = list(allele_fs.items())
-    fs_entries = [(k, d) for k, d in entries if d.get("produces_muc1_fs") is True]
-    shifted = [(k, d) for k, d in entries if d.get("reading_frame_shift", "in_frame") != "in_frame"]
-    review = [(k, d) for k, d in entries if d.get("compound_frameshift_review") is True]
+    fs_entries = _prefer([(k, d) for k, d in entries if d.get("produces_muc1_fs") is True])
+    shifted = _prefer(
+        [(k, d) for k, d in entries if d.get("reading_frame_shift", "in_frame") != "in_frame"]
+    )
+    review = _prefer([(k, d) for k, d in entries if d.get("compound_frameshift_review") is True])
     wt = [(k, d) for k, d in entries if d.get("reading_frame_shift", "in_frame") == "in_frame"]
-    primary_key, primary = (fs_entries or shifted or review or entries)[0]
+    primary_key, primary = (fs_entries or shifted or review or _prefer(entries))[0]
     mut_repeats: int | None = primary.get("total_vntr_units") if (fs_entries or shifted) else None
     wt_repeats: int | None = wt[0][1].get("total_vntr_units") if wt else None
 
     pcls = classifications.get(primary_key)
-    raw_m = pcls.get("mutations", []) if isinstance(pcls, Mapping) else []
+    raw_m = (
+        (pcls.get("mutations") or pcls.get("mutations_detected") or [])
+        if isinstance(pcls, Mapping)
+        else []
+    )
     muts = [m for m in raw_m if isinstance(m, Mapping)] if isinstance(raw_m, Sequence) else []
     cis = reconcile_cis_indels(
         muts,
@@ -191,13 +235,16 @@ def summarize_summary_muc1_fs(summary: Mapping[str, Any]) -> dict[str, Any] | No
     for k in cis:
         if k in primary:
             cis[k] = primary[k]
+    if profiles[primary_key][1]:
+        cis["compound_muc1_fs"] = False
+        cis["compound_frameshift_review"] = False
     cis["compound_muc1_fs"] = bool(cis["compound_muc1_fs"]) or any(
-        bool(d.get("compound_muc1_fs")) for _, d in entries
+        bool(d.get("compound_muc1_fs")) for k, d in entries if not profiles[k][1]
     )
     cis["compound_frameshift_review"] = (
         bool(cis["compound_frameshift_review"])
         or cis["compound_muc1_fs"]
-        or any(bool(d.get("compound_frameshift_review")) for _, d in entries)
+        or any(bool(d.get("compound_frameshift_review")) for k, d in entries if not profiles[k][1])
     )
     return {
         "primary_allele": primary_key,

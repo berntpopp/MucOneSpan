@@ -234,10 +234,10 @@ def compute_clinical_decision(
         muc1_fs_summary = summarize_summary_muc1_fs(summary)
     compound_reasons = compound_frameshift_reasons(summary, muc1_fs_summary)
     skew_warnings = genomic_stoichiometry_warnings(summary)
-    subclonal_qc = extract_subclonal_qc(summary)
+    subclonal_qc = None if pathogenic_mutations else extract_subclonal_qc(summary)
     subclonal_reasons = subclonal_qc_reasons(subclonal_qc)
 
-    if pathogenic_mutations and not compound_reasons and not subclonal_reasons:
+    if pathogenic_mutations:
         state = "PATHOGENIC"
         title = "Pathogenic Variant Detected (ADTKD-MUC1)"
         badge_label = "PATHOGENIC"
@@ -268,7 +268,8 @@ def compute_clinical_decision(
             )
         details.extend(benign_notes)
         details.extend(
-            f"Quality caveat: {reason}" for reason in selection_reasons + reconstruction_reasons
+            f"Quality caveat: {reason}"
+            for reason in selection_reasons + reconstruction_reasons + compound_reasons
         )
         details.extend(stage_caveats)
         details.extend(skew_warnings)
@@ -307,14 +308,6 @@ def compute_clinical_decision(
         if ambiguous_bases > decision_settings.max_ambiguous_bases:
             reasons.append(
                 f"High number of ambiguous consensus bases ({ambiguous_bases}) detected."
-            )
-        for m in pathogenic_mutations:
-            m_name = m.get("name") or m.get("mutation_name", "Unknown variant")
-            rep_idx = m.get("repeat_index", "N/A")
-            allele_name = str(m.get("allele", "allele")).replace("_", " ").title()
-            reasons.append(
-                f"{allele_name}: Observed variant ({m_name} at repeat {rep_idx}) "
-                "withheld from PATHOGENIC by fail-closed clinical review gate."
             )
         for m in uncertain_mutations:
             m_name = m.get("name") or m.get("mutation_name", "Unknown variant")

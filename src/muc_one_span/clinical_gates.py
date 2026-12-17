@@ -172,18 +172,46 @@ def _compound_flags(obj: Any) -> tuple[bool, bool]:
     return comp_fs, comp_rev
 
 
+def _is_unsupported_artefact_allele(acls: Mapping[str, Any]) -> bool:
+    """True when an allele has detected mutations and all are read-level not_supported."""
+    muts = acls.get("mutations") or acls.get("mutations_detected")
+    if not isinstance(muts, Sequence) or isinstance(muts, (str, bytes)):
+        return False
+    mut_dicts = [m for m in muts if isinstance(m, Mapping)]
+    if not mut_dicts:
+        return False
+    return all(
+        isinstance(rs := m.get("read_support"), Mapping)
+        and rs.get("status") == "not_supported"
+        and m.get("vcf_support") is not True
+        for m in mut_dicts
+    )
+
+
 def compound_frameshift_reasons(
     summary: Mapping[str, Any],
     muc1_fs_summary: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Return fail-closed reasons when any allele or summary flags compound cis frameshift."""
     flagged: dict[str, bool] = {}
-
-    def _record(allele_key: str, comp_fs: bool, comp_rev: bool) -> None:
-        if comp_rev:
-            flagged[allele_key] = flagged.get(allele_key, False) or comp_fs
+    ignored_alleles: set[str] = set()
+    suppressed_alleles: set[str] = set()
 
     classifications = summary.get("classifications")
+    if isinstance(classifications, Mapping):
+        for akey in sorted(classifications):
+            acls = classifications[akey]
+            if isinstance(acls, Mapping) and _is_unsupported_artefact_allele(acls):
+                ignored_alleles.add(str(akey))
+
+    def _record(allele_key: str, comp_fs: bool, comp_rev: bool) -> None:
+        if not comp_rev:
+            return
+        if allele_key in ignored_alleles:
+            suppressed_alleles.add(allele_key)
+            return
+        flagged[allele_key] = flagged.get(allele_key, False) or comp_fs
+
     if isinstance(classifications, Mapping):
         for akey in sorted(classifications):
             acls = classifications[akey]
@@ -214,7 +242,15 @@ def compound_frameshift_reasons(
         if sum_rev and not flagged:
             primary = muc1_fs_summary.get("primary_allele")
             key = str(primary) if isinstance(primary, str) and primary else "Sample"
-            _record(key, sum_fs, sum_rev)
+            only_from_suppressed = key in ignored_alleles or (
+                bool(suppressed_alleles)
+                and (
+                    (isinstance(mfs_alleles, Mapping) and bool(mfs_alleles))
+                    or isinstance(classifications, Mapping)
+                )
+            )
+            if not only_from_suppressed:
+                _record(key, sum_fs, sum_rev)
 
     reasons: list[str] = []
     for key, comp_fs in flagged.items():
