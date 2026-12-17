@@ -53,12 +53,16 @@ STAGES = (DEFAULT_STAGE, LENGTHS_STAGE)
 LENGTH_STAGE_KEYS = frozenset(
     f"hybrid.{name}"
     for name in (
+        "seed",
         "anchor_max_edits",
         "min_span_units",
         "max_span_units",
+        "max_spanning_reads_cap",
         "flank_anchor_bp",
         "flank_anchor_edit_divisor",
         "flank_anchor_edit_floor",
+        "flank_slice_bp",
+        "amplicon_primer_guard_bp",
         "peak_window_base_bp",
         "peak_window_per_unit_bp",
         "kde_bandwidth_base_bp",

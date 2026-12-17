@@ -464,3 +464,133 @@ def test_round5_shifted_flank_defensive_guards() -> None:
         benign_repeats={benign_rep},
     )
     assert het_ben.col_hits > 2 and not het_ben.flagged
+
+
+@pytest.mark.parametrize(
+    "mode", ["wt_15pct", "c10_other_15pct", "c10_adj_15pct", "c8_other_15pct", "c8_adj_15pct"]
+)
+def test_15pct_dupc_mosaic_inside_polyclonal_wt_c10_or_c8_shadow_never_dismissed(mode: str) -> None:
+    """0-FN: 15% (9/60) de novo dupC mosaic inside polyclonal WT, C10, or C8 -1u shadows always fails closed."""
+    from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
+    from muc_one_span.hybrid.slippage import verify_slippage_with_parents
+    from tests.unit.hybrid.test_slippage import _poly_reads, _rich_inner, _spans_from_seq
+
+    in_35 = _rich_inner(26)
+    c10 = apply_mutation(synth.RD.repeats["X"], synth.RD.mutations["insCCC_benign"]["changes"])
+    c8 = apply_mutation(synth.RD.repeats["X"], synth.RD.mutations["dupC"]["changes"])
+    if mode.startswith("wt"):
+        parent_in, skip = in_35, None
+        mos_in = [*in_35[:5], c8, *in_35[6:-1]]
+    elif mode.startswith("c10"):
+        parent_in, skip = [*in_35[:11], c10, *in_35[12:]], 11
+        mos_in = (
+            [*parent_in[:10], c8, c10, *parent_in[12:-1]]
+            if "adj" in mode
+            else [*parent_in[:5], c8, *parent_in[6:-1]]
+        )
+    else:
+        parent_in, skip = [*in_35[:11], c8, *in_35[12:]], 11
+        mos_in = (
+            [*parent_in[:10], c8, c8, *parent_in[12:-1]]
+            if "adj" in mode
+            else [*parent_in[:5], c8, *parent_in[6:-1]]
+        )
+    parent_seq = synth.allele(parent_in)
+    p_sp = _spans_from_seq(parent_seq, 400, seed=401)
+    sh_sp = _poly_reads(parent_in, 51, 402, skip_idx=skip) + _spans_from_seq(
+        synth.allele(mos_in), 9, seed=403
+    )
+    m = LengthModel(
+        peaks=[LengthPeak(float(len(parent_seq)), 400, list(p_sp))],
+        rejected=[
+            {
+                "center_bp": float(len(parent_seq) - UNIT),
+                "units": 34,
+                "support": 60,
+                "reason": "support_below_threshold",
+            }
+        ],
+        short_products=[],
+        unassigned=[],
+        total=460,
+    )
+    call = verify_slippage_with_parents(
+        m, p_sp + sh_sp, {0: [parent_seq]}, S, UNIT, repeat_dict=synth.RD
+    )
+    assert call.relabeled == 0
+    assert len(m.gate_relevant_rejections) == 1
+
+
+def test_verify_slippage_with_parents_refreshes_flanks_and_preserves_minus1() -> None:
+    """Post-phase verify_slippage_with_parents strips stale flank_subclone entries and resolves -2u using seeded -1u."""
+    import random
+
+    from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
+    from muc_one_span.hybrid.slippage import SLIPPAGE_REASON, verify_slippage_with_parents
+    from tests.unit.hybrid.test_slippage import _rich_inner, _spans_from_seq
+
+    in_a = _rich_inner(26)  # 35u
+    in_b = list(in_a)
+    in_b[8], in_b[14], in_b[20] = "E", "A", "C"
+    pa, pb = synth.allele(in_a), synth.allele(in_b)
+
+    p_sp = _spans_from_seq(pa, 250, seed=501) + _spans_from_seq(pb, 250, seed=502)
+    rng1, rng2 = random.Random(503), random.Random(504)
+    m1_recs = [
+        rec
+        for i in range(60)
+        for drop in [rng1.randrange(len(in_a))]
+        for rec in synth.reads(
+            synth.allele(in_a[:drop] + in_a[drop + 1 :]), 1, err=0.005, seed=50300 + i
+        )
+    ]
+    m2_recs = [
+        rec
+        for i in range(20)
+        for drop in [set(rng2.sample(range(len(in_b)), 2))]
+        for rec in synth.reads(
+            synth.allele([u for k, u in enumerate(in_b) if k not in drop]),
+            1,
+            err=0.005,
+            seed=50400 + i,
+        )
+    ]
+    m1_sp = categorize_reads(m1_recs, ANCH, S).spanning
+    m2_sp = categorize_reads(m2_recs, ANCH, S).spanning
+
+    m = LengthModel(
+        peaks=[LengthPeak(float(len(pa)), len(p_sp), list(p_sp))],
+        rejected=[
+            {
+                "center_bp": float(len(pa) - UNIT),
+                "units": 34,
+                "support": 60,
+                "reason": SLIPPAGE_REASON,
+                "delta_units": -1,
+            },
+            {
+                "center_bp": float(len(pa) - 2 * UNIT),
+                "units": 33,
+                "support": 20,
+                "reason": "support_below_threshold",
+            },
+            {
+                "center_bp": float(len(pa) + UNIT),
+                "units": 36,
+                "support": 15,
+                "reason": "support_below_threshold",
+                "flank_subclone": True,
+            },
+        ],
+        short_products=[],
+        unassigned=[],
+        slippage_products=list(m1_sp),
+        total=len(p_sp) + len(m1_sp) + len(m2_sp),
+    )
+    call = verify_slippage_with_parents(
+        m, p_sp + m1_sp + m2_sp, {0: [pa, pb]}, S, UNIT, repeat_dict=synth.RD
+    )
+    assert call.relabeled == 1
+    assert not any(r.get("flank_subclone") for r in m.rejected)
+    assert len(m.slippage_products) == len(m1_sp) + len(m2_sp)
+    assert m.gate_relevant_rejections == []

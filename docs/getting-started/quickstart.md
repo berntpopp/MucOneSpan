@@ -8,7 +8,7 @@ Get started with MucOneSpan in under 5 minutes. This tutorial walks through the 
 
 - MucOneSpan installed ([Installation Guide](installation.md))
 - PacBio HiFi CCS reads or Oxford Nanopore (ONT) Q20+ reads from a MUC1 VNTR PCR amplicon
-  (genomic long reads also work; pass `--assay genomic` to record the library type)
+  (genomic long reads also work; pass `--assay genomic` to evaluate full flanks, disable PCR-only relaxations, and enable diploid stoichiometry skew warnings)
 - `samtools` on PATH for BAM input; the deprecated ladder engine also needs minimap2,
   bcftools and Clair3
 
@@ -25,12 +25,17 @@ muconespan run \
   --report
 ```
 
-The same command serves HiFi and ONT reads: the hybrid engine takes no platform,
-thread, coverage or reference option. Those are ladder-only; given to a hybrid run
-they print a warning and are listed in `summary.json["ignored_options"]`. BAM input
-is streamed read by read through `samtools fastq`, so subset a WGS BAM to the MUC1
-region first (for example `samtools view -b in.bam chr1:155185000-155195000` on hg38,
-which covers the MUC1 gene; adjust the coordinates for other builds).
+The same command serves HiFi and ONT reads: `--threads` (`run.threads`, default 4)
+parallelizes hybrid read categorization, alignment projection, consensus polishing,
+slippage verification, and read-support evaluation (as well as optional IGV alignment),
+while `--assay` selects `amplicon` (primer masking around flanking SNPs including
+`rs4072037` and PCR-artifact relaxations) or `genomic`. The hybrid engine takes no
+platform, coverage, or reference option; those ladder-only options (`--platform`,
+`--min-coverage`, `--mapping-timeout` unless IGV alignment is requested, `--reference`,
+`--clair3-model`, `--min-qual`, `--minimap2-preset`) print a warning and are listed in
+`summary.json["ignored_options"]`. BAM input is streamed read by read through `samtools fastq`,
+so subset a WGS BAM to the MUC1 region first (for example `samtools view -b in.bam chr1:155185000-155195000`
+on hg38, which covers the MUC1 gene; adjust the coordinates for other builds).
 
 Add `--report-igv embedded` for an interactive alignment browser in the report
 (needs `minimap2`, `samtools` and igv-reports `create_report`; 1.13.0 verified), and

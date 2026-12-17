@@ -6,6 +6,8 @@ Missing evidence is never treated as support.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from muc_one_span.settings import DEFAULT_SETTINGS
@@ -105,6 +107,15 @@ def mutation_blockers(mutation: dict[str, Any]) -> list[str]:
         and mutation.get("produces_muc1_fs") is not True
     ):
         blockers.append("does not produce canonical Exon-2 MUC1-fs protein")
+    if mutation.get("compound_muc1_fs") is True:
+        blockers.append(
+            "compound cis MUC1-fs frameshift (multiple non-+1 mod 3 indels in cis; "
+            "clinical review required)"
+        )
+    elif mutation.get("compound_frameshift_review") is True:
+        blockers.append(
+            "multiple frameshift indels detected in cis (compound frameshift review required)"
+        )
     if mutation.get("template_match") is not True or not mutation.get("mutation_name"):
         blockers.append("event identity not established (no exact dictionary template)")
     if mutation.get("localization_status") == "ambiguous":
@@ -122,6 +133,173 @@ def mutation_blockers(mutation: dict[str, Any]) -> list[str]:
                 f"no explicit sequence-level support ({status or 'status unavailable'})"
             )
     return blockers
+
+
+def inherit_allele_muc1_fs(
+    mut_copy: dict[str, Any], allele_muc1_fs: Mapping[str, Any] | None
+) -> None:
+    """Inherit allele-level Exon-2 MUC1-fs flags onto frameshift mutation records."""
+    if allele_muc1_fs is None or mut_copy.get("frameshift") is not True:
+        return
+    if (
+        "premature_stop_before_canonical_ptc" not in mut_copy
+        and allele_muc1_fs.get("premature_stop_before_canonical_ptc") is True
+    ):
+        mut_copy["premature_stop_before_canonical_ptc"] = True
+    if "reading_frame_shift" not in mut_copy and isinstance(
+        allele_muc1_fs.get("reading_frame_shift"), str
+    ):
+        mut_copy["reading_frame_shift"] = allele_muc1_fs["reading_frame_shift"]
+    if "produces_muc1_fs" not in mut_copy and isinstance(
+        allele_muc1_fs.get("produces_muc1_fs"), bool
+    ):
+        mut_copy["produces_muc1_fs"] = allele_muc1_fs["produces_muc1_fs"]
+    if "compound_muc1_fs" not in mut_copy and isinstance(
+        allele_muc1_fs.get("compound_muc1_fs"), bool
+    ):
+        mut_copy["compound_muc1_fs"] = allele_muc1_fs["compound_muc1_fs"]
+    if "compound_frameshift_review" not in mut_copy and isinstance(
+        allele_muc1_fs.get("compound_frameshift_review"), bool
+    ):
+        mut_copy["compound_frameshift_review"] = allele_muc1_fs["compound_frameshift_review"]
+
+
+def _compound_flags(obj: Any) -> tuple[bool, bool]:
+    if not isinstance(obj, Mapping):
+        return False, False
+    comp_fs = obj.get("compound_muc1_fs") is True
+    comp_rev = obj.get("compound_frameshift_review") is True or comp_fs
+    return comp_fs, comp_rev
+
+
+def _is_unsupported_artefact_allele(acls: Mapping[str, Any]) -> bool:
+    """True when an allele has detected mutations and all are read-level not_supported."""
+    muts = acls.get("mutations") or acls.get("mutations_detected")
+    if not isinstance(muts, Sequence) or isinstance(muts, (str, bytes)):
+        return False
+    mut_dicts = [m for m in muts if isinstance(m, Mapping)]
+    if not mut_dicts:
+        return False
+    return all(
+        isinstance(rs := m.get("read_support"), Mapping)
+        and rs.get("status") == "not_supported"
+        and m.get("vcf_support") is not True
+        for m in mut_dicts
+    )
+
+
+def compound_frameshift_reasons(
+    summary: Mapping[str, Any],
+    muc1_fs_summary: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Return fail-closed reasons when any allele or summary flags compound cis frameshift."""
+    flagged: dict[str, bool] = {}
+    ignored_alleles: set[str] = set()
+    suppressed_alleles: set[str] = set()
+
+    classifications = summary.get("classifications")
+    if isinstance(classifications, Mapping):
+        for akey in sorted(classifications):
+            acls = classifications[akey]
+            if isinstance(acls, Mapping) and _is_unsupported_artefact_allele(acls):
+                ignored_alleles.add(str(akey))
+
+    def _record(allele_key: str, comp_fs: bool, comp_rev: bool) -> None:
+        if not comp_rev:
+            return
+        if allele_key in ignored_alleles:
+            suppressed_alleles.add(allele_key)
+            return
+        flagged[allele_key] = flagged.get(allele_key, False) or comp_fs
+
+    if isinstance(classifications, Mapping):
+        for akey in sorted(classifications):
+            acls = classifications[akey]
+            if not isinstance(acls, Mapping):
+                continue
+            _record(str(akey), *_compound_flags(acls))
+            _record(str(akey), *_compound_flags(acls.get("muc1_fs")))
+            muts = acls.get("mutations") or acls.get("mutations_detected")
+            if isinstance(muts, Sequence) and not isinstance(muts, (str, bytes)):
+                for mut in muts:
+                    _record(str(akey), *_compound_flags(mut))
+
+    alleles = summary.get("alleles")
+    if isinstance(alleles, Mapping):
+        for akey in sorted(alleles):
+            a_info = alleles[akey]
+            if not isinstance(a_info, Mapping):
+                continue
+            _record(str(akey), *_compound_flags(a_info))
+            _record(str(akey), *_compound_flags(a_info.get("muc1_fs")))
+
+    if isinstance(muc1_fs_summary, Mapping):
+        mfs_alleles = muc1_fs_summary.get("alleles")
+        if isinstance(mfs_alleles, Mapping):
+            for akey in sorted(mfs_alleles):
+                _record(str(akey), *_compound_flags(mfs_alleles[akey]))
+        sum_fs, sum_rev = _compound_flags(muc1_fs_summary)
+        if sum_rev and not flagged:
+            primary = muc1_fs_summary.get("primary_allele")
+            key = str(primary) if isinstance(primary, str) and primary else "Sample"
+            only_from_suppressed = key in ignored_alleles or (
+                bool(suppressed_alleles)
+                and (
+                    (isinstance(mfs_alleles, Mapping) and bool(mfs_alleles))
+                    or isinstance(classifications, Mapping)
+                )
+            )
+            if not only_from_suppressed:
+                _record(key, sum_fs, sum_rev)
+
+    reasons: list[str] = []
+    for key, comp_fs in flagged.items():
+        label = key.replace("_", " ").title() if key != "Sample" else "Sample"
+        if comp_fs:
+            reasons.append(
+                f"{label}: Compound cis MUC1-fs frameshift (+1 mod 3 from multiple "
+                "non-+1 mod 3 indels in cis; clinical review required)."
+            )
+        else:
+            reasons.append(
+                f"{label}: Multiple frameshift indels detected in cis "
+                "(compound frameshift review required)."
+            )
+    return reasons
+
+
+def genomic_stoichiometry_warnings(summary: Mapping[str, Any]) -> list[str]:
+    """Return warning caveats when ``hybrid.genomic_stoichiometry_skew.warning`` is True."""
+    hybrid = summary.get("hybrid")
+    if not isinstance(hybrid, Mapping):
+        return []
+    skew = hybrid.get("genomic_stoichiometry_skew")
+    if not isinstance(skew, Mapping) or skew.get("warning") is not True:
+        return []
+    ratio = skew.get("ratio")
+    threshold = skew.get("threshold")
+    allele_reads = skew.get("allele_reads")
+    parts: list[str] = []
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and math.isfinite(ratio):
+        if (
+            isinstance(threshold, (int, float))
+            and not isinstance(threshold, bool)
+            and math.isfinite(threshold)
+        ):
+            parts.append(f"ratio {ratio:.2f}:1 exceeds threshold {threshold:.2f}:1")
+        else:
+            parts.append(f"ratio {ratio:.2f}:1")
+    if (
+        isinstance(allele_reads, Sequence)
+        and not isinstance(allele_reads, (str, bytes))
+        and len(allele_reads) >= 2
+    ):
+        parts.append(f"allele reads {allele_reads[0]} vs {allele_reads[1]}")
+    detail = f" ({'; '.join(parts)})" if parts else ""
+    return [
+        f"Quality caveat: Genomic diploid stoichiometry skew warning{detail}; "
+        "interpret for possible allelic imbalance, mosaicism, or sample mixture."
+    ]
 
 
 def depth_assessed(alleles: list[Any]) -> bool:
@@ -204,3 +382,52 @@ def allele_gate_reasons(info: Any, label: str, *, assessed: bool = True) -> list
     if genotype in _GENOTYPE_REASONS:
         reasons.append(f"{label}: {_GENOTYPE_REASONS[genotype]}.")
     return reasons
+
+
+def _legacy_min_total_reads(summary: Mapping[str, Any]) -> int:
+    config = summary.get("configuration")
+    settings = config.get("settings") if isinstance(config, Mapping) else None
+    cd = settings.get("clinical_decision") if isinstance(settings, Mapping) else None
+    if isinstance(cd, Mapping):
+        val = cd.get("legacy_min_total_reads")
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return DEFAULT_SETTINGS.clinical_decision.legacy_min_total_reads
+
+
+def has_confirmed_pathogenic_mutation(summary: Mapping[str, Any]) -> bool:
+    """Return True when at least one mutation passes all pathogenic and carrier-depth gates."""
+    classifications = summary.get("classifications")
+    if not isinstance(classifications, Mapping):
+        return False
+    alleles = summary.get("alleles")
+    a1_raw = alleles.get("allele_1") if isinstance(alleles, Mapping) else None
+    a2_raw = alleles.get("allele_2") if isinstance(alleles, Mapping) else None
+    a1 = dict(a1_raw) if isinstance(a1_raw, Mapping) else {}
+    a2 = dict(a2_raw) if isinstance(a2_raw, Mapping) else {}
+    carriers = {"allele_1": a1, "allele_2": a2}
+    assessed = depth_assessed([a1, a2])
+    total_reads = (a1.get("reads", 0) or 0) + (a2.get("reads", 0) or 0)
+    low_coverage = (
+        not assessed and total_reads < _legacy_min_total_reads(summary) and (bool(a1) or bool(a2))
+    )
+    if low_coverage:
+        return False
+    for allele_key, acls in classifications.items():
+        if not isinstance(acls, Mapping):
+            continue
+        if depth_gate_failure(carriers.get(allele_key) or {}, assessed=assessed) is not None:
+            continue
+        allele_mfs = acls.get("muc1_fs") if isinstance(acls.get("muc1_fs"), Mapping) else None
+        muts = acls.get("mutations") or acls.get("mutations_detected")
+        if not isinstance(muts, Sequence) or isinstance(muts, (str, bytes)):
+            continue
+        for mut in muts:
+            if not isinstance(mut, Mapping):
+                continue
+            mut_copy = dict(mut)
+            mut_copy["allele"] = allele_key
+            inherit_allele_muc1_fs(mut_copy, allele_mfs)
+            if not is_benign_in_frame(mut_copy) and not mutation_blockers(mut_copy):
+                return True
+    return False

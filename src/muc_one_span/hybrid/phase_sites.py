@@ -18,32 +18,86 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections import Counter, defaultdict
+from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
-from muc_one_span.hybrid.align import Columns, global_columns
-from muc_one_span.hybrid.polish import _runs, read_run_length, run_bounded
+from muc_one_span.hybrid.align import (
+    Columns,
+    RunFast,
+    Site,
+    SiteSpecs,
+    build_site_specs,
+    cigar_run_obs,
+    extract_cols_ins,
+    global_columns,
+    iter_projected_map,
+    tally_pairs,
+)
+from muc_one_span.hybrid.allele_fields import project_flank_features
+from muc_one_span.hybrid.polish import _runs, extract_run_obs, read_run_length
 from muc_one_span.hybrid.run_strand import run_mixture
+from muc_one_span.hybrid.stats import binom_upper_tail
 from muc_one_span.settings import HybridSettings
+
+_DEFAULT_GLOBAL_COLUMNS = global_columns
 
 AF_DECIMALS = 3  # reporting precision of a site's allele fraction (format, not a tunable)
 GAP = "-"  # deletion symbol in projected columns (``align.Columns``)
 # Event grid (structural): column p sits at GRID_COLUMN * p and the insertion slot
 # before column p half a column earlier, so features touch when <= one column apart.
 GRID_COLUMN = 2
-Site = tuple[str, int]
 Meta = dict[Site, tuple[str, int]]
 _EMPTY_COUNTER: Counter[Any] = Counter()
+_DNA_BASES = frozenset({"A", "C", "G", "T"})
+FLANK_KINDS = frozenset({"flank_left", "flank_right"})
+_FLANK_MIN_DEPTH = 5
+_FLANK_NOISE_RATE = 0.05
+_FLANK_BINOM_ALPHA = 0.0005
+_FLANK_MIN_MEAN_PHRED = 8.0
+_FLANK_RIGHT_GRID_BASE = 1_000_000
+
+
+def _extract_vntr_row(
+    read: str,
+    cons: str,
+    proj: Columns,
+    specs: SiteSpecs,
+    *,
+    want_clean: bool = False,
+    want_impure: bool = False,
+    want_diffs: bool = False,
+) -> tuple[dict[Site, Any], dict[Site, int], dict[Site, int], list[tuple[Site, Any]]]:
+    f, diffs = extract_cols_ins(cons, proj, specs, want_diffs=want_diffs)
+    run_fast = specs[6]
+    if not (want_clean or want_impure):
+        pt2q = proj.t2q
+        for key, s, e, b, _lb, _rb in run_fast:
+            rval = read_run_length(read, pt2q, s, e, b)
+            f[key] = rval
+            if want_diffs:
+                diffs.append((key, rval))
+        return f, {}, {}, diffs
+    c_row, i_row = extract_run_obs(
+        read, proj, run_fast, f, want_clean, want_impure, diffs_out=diffs if want_diffs else None
+    )
+    return f, c_row, i_row, diffs
 
 
 def features(
     cons: str,
-    reads: list[str],
+    reads: Sequence[str],
     settings: HybridSettings,
     *,
     clean: list[dict[Site, int]] | None = None,
     impure: list[dict[Site, int]] | None = None,
     projections: list[Columns] | None = None,
+    counts_out: dict[Site, Counter[Any]] | None = None,
+    threads: int = 1,
+    span_reads: Sequence[Any] | None = None,
+    flank_anchors: bool = True,
+    flank_refs: tuple[str, str] | None = None,
+    flank_quals: list[dict[Site, int]] | None = None,
 ) -> tuple[list[dict[Site, Any]], Meta]:
     """Per-read alleles at every column, insertion slot and homopolymer-run site.
 
@@ -62,166 +116,145 @@ def features(
     delinsAT split an X unit's C7 run). When ``projections`` is given, each read's
     ``align.Columns`` projection is appended so callers can reuse the single alignment pass.
     """
-    runs = _runs(cons, settings.phase_run_min_len)
-    in_run = {i for s, e, _ in runs for i in range(s, e)}
-    before = {s: b for s, _e, b in runs}  # slot before a run's first base -> its base
-    after = {e: b for _s, e, b in runs}  # slot after a run's last base -> its base
-    n = len(cons)
-    col_specs = [(pos, ("col", pos)) for pos in range(n) if pos not in in_run]
-    boundary_ins = [
-        (pos, ("ins", pos), after.get(pos), before.get(pos))
-        for pos in range(n)
-        if pos in before or pos in after
-    ]
-    plain_ins = [
-        (pos, ("ins", pos))
-        for pos in range(n)
-        if pos not in in_run and pos not in before and pos not in after
-    ]
-    run_specs = [(("run", s), s, e, b) for s, e, b in runs]
-    want_obs = clean is not None or impure is not None
-    feats = []
-    for read in reads:
-        proj = global_columns(read, cons)
-        if projections is not None:
+    specs = build_site_specs(cons, _runs(cons, settings.phase_run_min_len))
+    want_clean, want_impure, keep_projs, want_diffs = (
+        clean is not None,
+        impure is not None,
+        projections is not None,
+        counts_out is not None,
+    )
+
+    def _worker(
+        read: str, c: str
+    ) -> tuple[
+        Columns | None, dict[Site, Any], dict[Site, int], dict[Site, int], list[tuple[Site, Any]]
+    ]:
+        proj = global_columns(read, c)
+        f, c_row, i_row, diffs = _extract_vntr_row(
+            read,
+            c,
+            proj,
+            specs,
+            want_clean=want_clean,
+            want_impure=want_impure,
+            want_diffs=want_diffs,
+        )
+        return (proj if keep_projs else None, f, c_row, i_row, diffs)
+
+    feats: list[dict[Site, Any]] = []
+    raw_counts: dict[Site, dict[Any, int]] = {}
+    for _read, (proj, f, c_row, i_row, diffs) in iter_projected_map(
+        cons,
+        reads,
+        _worker,
+        threads,
+        copy_result=lambda t: (t[0], t[1].copy(), t[2].copy(), t[3].copy(), t[4]),
+    ):
+        if projections is not None and proj is not None:
             projections.append(proj)
-        pcols = proj.cols
-        pins = proj.ins
-        pt2q = proj.t2q
-        f: dict[Site, Any] = {}
-        for pos, key in col_specs:
-            f[key] = pcols[pos]
-        for pos, key, left_b, right_b in boundary_ins:
-            ins_seq = pins.get(pos, "")
-            f[key] = _boundary_insert(ins_seq, left_b, right_b) if ins_seq else ""
-        for pos, key in plain_ins:
-            f[key] = pins.get(pos, "")
-        c_row: dict[Site, int] = {}
-        i_row: dict[Site, int] = {}
-        for key, s, e, b in run_specs:
-            run_len = read_run_length(read, pt2q, s, e, b)
-            f[key] = run_len
-            if want_obs and run_bounded(proj, cons, s, e):
-                left = pt2q[s - 1] + 1 if s > 0 else pt2q[s]
-                segment = read[left : pt2q[e]]
-                if segment.strip(b) == "":
-                    if clean is not None:
-                        c_row[key] = len(segment)
-                elif impure is not None:
-                    i_row[key] = run_len
         if clean is not None:
             clean.append(c_row)
         if impure is not None:
             impure.append(i_row)
+        if want_diffs:
+            tally_pairs(raw_counts, diffs)
         feats.append(f)
-    return feats, {key: (b, e - s) for key, s, e, b in run_specs}
+    if span_reads is not None and flank_anchors:
+        f_rows, q_rows = project_flank_features(span_reads, flank_refs=flank_refs, threads=threads)
+        for f, f_row in zip(feats, f_rows, strict=True):
+            if f_row:
+                f.update(f_row)
+                if want_diffs:
+                    tally_pairs(raw_counts, f_row.items())
+        if flank_quals is not None:
+            flank_quals.extend(q_rows)
+    elif flank_quals is not None:
+        flank_quals.extend({} for _ in reads)
+    if counts_out is not None and reads:
+        n_reads = len(reads)
+        for site, default in specs[2].items():
+            d = raw_counts.get(site)
+            if d is None:
+                raw_counts[site] = {default: n_reads}
+            elif (rem := n_reads - sum(d.values())) > 0:
+                d[default] = d.get(default, 0) + rem
+        counts_out.update({site: Counter(d) for site, d in raw_counts.items()})
+    return feats, {key: (b, e - s) for key, s, e, b in specs[5]}
 
 
 def run_observations(
     cons: str,
-    reads: list[str],
+    reads: Sequence[str],
     settings: HybridSettings,
+    *,
+    threads: int = 1,
 ) -> tuple[list[dict[Site, int]], list[dict[Site, int]]]:
     """Per-read clean and bounded-impure homopolymer-run observations without col/ins dicts."""
-    runs = _runs(cons, settings.phase_run_min_len)
-    run_specs = [(("run", s), s, e, b) for s, e, b in runs]
-    clean: list[dict[Site, int]] = []
-    impure: list[dict[Site, int]] = []
-    for read in reads:
-        proj = global_columns(read, cons)
-        pt2q = proj.t2q
-        c_row: dict[Site, int] = {}
-        i_row: dict[Site, int] = {}
-        for key, s, e, b in run_specs:
-            if not run_bounded(proj, cons, s, e):
-                continue
-            left = pt2q[s - 1] + 1 if s > 0 else pt2q[s]
-            segment = read[left : pt2q[e]]
-            if segment.strip(b) == "":
-                c_row[key] = len(segment)
-            else:
-                i_row[key] = read_run_length(read, pt2q, s, e, b)
-        clean.append(c_row)
-        impure.append(i_row)
-    return clean, impure
+    n_cons = len(cons)
+    run_fast: list[RunFast] = [
+        (("run", s), s, e, b, cons[s - 1] if s > 0 else None, cons[e] if e < n_cons else None)
+        for s, e, b in _runs(cons, settings.phase_run_min_len)
+    ]
+    use_cigar = global_columns is _DEFAULT_GLOBAL_COLUMNS
+    rows = [
+        pair
+        for _read, pair in iter_projected_map(
+            cons,
+            reads,
+            (lambda r, c: cigar_run_obs(r, c, run_fast, want_impure=True))
+            if use_cigar
+            else (
+                lambda r, c: extract_run_obs(r, global_columns(r, c), run_fast, None, True, True)
+            ),
+            threads,
+            copy_result=lambda t: (t[0].copy(), t[1].copy()),
+        )
+    ]
+    return [c for c, _i in rows], [i for _c, i in rows]
 
 
 def selected_features(
     cons: str,
-    reads: list[str],
+    reads: Sequence[str],
     wanted: set[Site],
     settings: HybridSettings,
+    *,
+    threads: int = 1,
+    span_reads: Sequence[Any] | None = None,
+    flank_anchors: bool = True,
+    flank_refs: tuple[str, str] | None = None,
 ) -> list[dict[Site, Any]]:
     """Per-read alleles restricted to the requested ``wanted`` sites (identical to ``features``)."""
-    runs = _runs(cons, settings.phase_run_min_len)
-    in_run = {i for s, e, _ in runs for i in range(s, e)}
-    before = {s: b for s, _e, b in runs}
-    after = {e: b for _s, e, b in runs}
-    n = len(cons)
-    col_specs = [
-        (pos, ("col", pos))
-        for kind, pos in wanted
-        if kind == "col" and 0 <= pos < n and pos not in in_run
-    ]
-    boundary_ins = [
-        (pos, ("ins", pos), after.get(pos), before.get(pos))
-        for kind, pos in wanted
-        if kind == "ins" and 0 <= pos < n and (pos in before or pos in after)
-    ]
-    plain_ins = [
-        (pos, ("ins", pos))
-        for kind, pos in wanted
-        if kind == "ins"
-        and 0 <= pos < n
-        and pos not in in_run
-        and pos not in before
-        and pos not in after
-    ]
-    run_specs = [(("run", s), s, e, b) for s, e, b in runs if ("run", s) in wanted]
-    feats = []
-    for read in reads:
-        proj = global_columns(read, cons)
-        pcols = proj.cols
-        pins = proj.ins
-        pt2q = proj.t2q
-        f: dict[Site, Any] = {}
-        for pos, key in col_specs:
-            f[key] = pcols[pos]
-        for pos, key, left_b, right_b in boundary_ins:
-            ins_seq = pins.get(pos, "")
-            f[key] = _boundary_insert(ins_seq, left_b, right_b) if ins_seq else ""
-        for pos, key in plain_ins:
-            f[key] = pins.get(pos, "")
-        for key, s, e, b in run_specs:
-            f[key] = read_run_length(read, pt2q, s, e, b)
-        feats.append(f)
+    if any(kind not in FLANK_KINDS for kind, _pos in wanted):
+        specs = build_site_specs(cons, _runs(cons, settings.phase_run_min_len), wanted)
+        feats = [
+            f
+            for _read, f in iter_projected_map(
+                cons,
+                reads,
+                lambda r, c: _extract_vntr_row(r, c, global_columns(r, c), specs)[0],
+                threads,
+                copy_result=dict.copy,
+            )
+        ]
+    else:
+        feats = [{} for _ in reads]
+    if span_reads is not None and flank_anchors and any(k in FLANK_KINDS for k, _ in wanted):
+        f_rows, _q_rows = project_flank_features(
+            span_reads, wanted=wanted, flank_refs=flank_refs, threads=threads
+        )
+        for f, f_row in zip(feats, f_rows, strict=True):
+            if f_row:
+                f.update(f_row)
     return feats
-
-
-def _boundary_insert(inserted: str, left: str | None, right: str | None) -> str:
-    """An insertion slot's allele next to a run: the bases that do not lengthen it.
-
-    A slot that touches a run (before its first base or after its last) holds the
-    inserted bases without those of the run's base on the side next to the run
-    (``left``: a run ending before the slot, ``right``: one starting after it); those
-    lengthen the run, which its run site already counts. An insertion of another base
-    at a run boundary (insG_pos54 in unit J: ``GCG|CCC`` read as ``GCGG|CCC``, the
-    aligner placing the extra G right before the C run) is a distinct event (Task 15l).
-    """
-    if left:
-        inserted = inserted.lstrip(left)
-    if right:
-        inserted = inserted.rstrip(right)
-    return inserted
 
 
 def site_counts(feats: list[dict[Site, Any]]) -> dict[Site, Counter[Any]]:
     """Per site, how many reads show each allele."""
-    counts: defaultdict[Site, Counter[Any]] = defaultdict(Counter)
+    raw: dict[Site, dict[Any, int]] = {}
     for f in feats:
-        for site, allele in f.items():
-            counts[site][allele] += 1
-    return dict(counts)
+        tally_pairs(raw, f.items())
+    return {site: Counter(d) for site, d in raw.items()}
 
 
 def modal_meta(counts: dict[Site, Counter[Any]], meta: Meta) -> Meta:
@@ -379,6 +412,39 @@ def _run_consistent(
     return weight >= s.het_af_min and p >= s.phase_strand_bias_alpha
 
 
+def _flank_minor(c: Counter[Any], major: Any, settings: HybridSettings) -> tuple[Any, int] | None:
+    if major not in _DNA_BASES:
+        return None
+    tot = sum(c.values())
+    if tot < _FLANK_MIN_DEPTH:
+        return None
+    rest = [(a, n) for a, n in c.most_common() if a != major and a in _DNA_BASES]
+    if not rest or rest[0][1] < settings.phase_min_minor_reads:
+        return None
+    minor, n_minor = rest[0]
+    if n_minor / tot < settings.het_af_min:
+        return None
+    if binom_upper_tail(n_minor, tot, _FLANK_NOISE_RATE) > _FLANK_BINOM_ALPHA:
+        return None
+    return minor, n_minor
+
+
+def _flank_qual_ok(
+    feats: list[dict[Site, Any]],
+    flank_quals: list[dict[Site, int]] | None,
+    site: Site,
+    minor: Any,
+) -> bool:
+    if flank_quals is None:
+        return True
+    qs = [
+        fq[site]
+        for f, fq in zip(feats, flank_quals, strict=True)
+        if f.get(site) == minor and site in fq
+    ]
+    return not qs or (sum(qs) / len(qs) >= _FLANK_MIN_MEAN_PHRED)
+
+
 def candidates(
     feats: list[dict[Site, Any]],
     strands: list[str],
@@ -386,6 +452,7 @@ def candidates(
     settings: HybridSettings,
     *,
     counts: dict[Site, Counter[Any]] | None = None,
+    flank_quals: list[dict[Site, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Strand-consistent sites whose minor allele clears the run/column noise rules."""
     site_cnt = counts if counts is not None else site_counts(feats)
@@ -398,6 +465,13 @@ def candidates(
             pick = _run_minor(c, major, bg[site], settings, settings.phase_run_bg_multiplier)
             keep = pick is not None and _run_consistent(
                 feats, strands, modal, site, (major, pick[0]), settings
+            )
+        elif site[0] in FLANK_KINDS:
+            pick = _flank_minor(c, major, settings)
+            keep = (
+                pick is not None
+                and _flank_qual_ok(feats, flank_quals, site, pick[0])
+                and _column_consistent(feats, strands, site, pick[0], settings)
             )
         else:
             pick = _column_minor(c, major, settings)
@@ -487,7 +561,7 @@ def strand_biased_sites(
     site_cnt = counts if counts is not None else site_counts(feats)
     out = []
     for site, c in site_cnt.items():
-        if site[0] == "run":
+        if site[0] == "run" or site[0] in FLANK_KINDS:
             continue
         major, _ = c.most_common(1)[0]
         pick = _column_minor(c, major, settings)
@@ -516,6 +590,12 @@ def _grid_span(site: Site, meta: Meta) -> tuple[int, int]:
     kind, pos = site
     if kind == "run":
         return GRID_COLUMN * pos, GRID_COLUMN * (pos + meta[site][1] - 1)
+    if kind == "flank_left":
+        grid = -GRID_COLUMN * pos
+        return grid, grid
+    if kind == "flank_right":
+        grid = _FLANK_RIGHT_GRID_BASE + GRID_COLUMN * pos
+        return grid, grid
     grid = GRID_COLUMN * pos - (GRID_COLUMN // 2 if kind == "ins" else 0)
     return grid, grid
 

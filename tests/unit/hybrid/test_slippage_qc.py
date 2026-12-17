@@ -13,7 +13,7 @@ from muc_one_span.hybrid.known_events import known_event_sites
 from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
 from muc_one_span.hybrid.polish import _runs
 from muc_one_span.hybrid.slippage import recognise_slippage
-from muc_one_span.hybrid.slippage_qc import _run_span_len, shadow_heterogeneity
+from muc_one_span.hybrid.slippage_qc import _run_span_bounds, shadow_heterogeneity
 from muc_one_span.hybrid.spans import Anchors, SpanRead, categorize_reads
 from muc_one_span.settings import HybridSettings
 from tests.unit.hybrid import run_minor_synth as rms
@@ -509,12 +509,17 @@ def test_round4_wt_ont_saturating_shifted_flank_and_clean_excess_coverage() -> N
     assert het_70.col_hits > 2 and het_70.flagged
 
 
-def test_round4_run_span_len_trims_adjacent_run_stutter_and_keeps_left_edge_inserts() -> None:
-    """Round 4 #3: _run_span_len trims adjacent C4/G3 boundary stutter while keeping ins[st] inserts."""
+def test_round4_run_span_bounds_trims_adjacent_run_stutter_and_keeps_left_edge_inserts() -> None:
+    """Round 4 #3: _run_span_bounds trims adjacent C4/G3 boundary stutter while keeping ins[st] inserts."""
+
+    def _span_len(*args: object, **kwargs: object) -> int:
+        left, right = _run_span_bounds(*args, **kwargs)  # type: ignore[arg-type]
+        return right - left
+
     # C4->C5 stutter placed at ins[6] right before adjacent G3 ([6, 9)): trimmed to 3 with left_run_base="C".
     p_c5 = global_columns("AGCCCCCGGGCT", "AGCCCCGGGCT")
-    assert _run_span_len(p_c5, 6, 9) == 4
-    assert _run_span_len(p_c5, 6, 9, left_run_base="C") == 3
+    assert _span_len(p_c5, 6, 9) == 4
+    assert _span_len(p_c5, 6, 9, left_run_base="C") == 3
 
     # G3->G4 stutter placed at ins[6] right after adjacent C4 ([2, 6)): trimmed to 4 with right_run_base="G".
     p_g4 = Columns(
@@ -524,12 +529,12 @@ def test_round4_run_span_len_trims_adjacent_run_stutter_and_keeps_left_edge_inse
         first=0,
         last=11,
     )
-    assert _run_span_len(p_g4, 2, 6) == 5
-    assert _run_span_len(p_g4, 2, 6, right_run_base="G") == 4
+    assert _span_len(p_g4, 2, 6) == 5
+    assert _span_len(p_g4, 2, 6, right_run_base="G") == 4
 
     # Non-run left-edge insertion (insG_pos54 shape: CGCG|CCC|GC -> CGCGG|CCC|GC): captured as +1 (len 4).
     p_ins = global_columns("ACGCGGCCCGC", "ACGCGCCCGC")
-    assert _run_span_len(p_ins, 5, 8) == 4
+    assert _span_len(p_ins, 5, 8) == 4
 
 
 @pytest.mark.parametrize(

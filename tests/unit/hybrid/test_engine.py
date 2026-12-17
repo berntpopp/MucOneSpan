@@ -250,7 +250,9 @@ def test_read_input_streams_fastq_gzip_and_bam(tmp_path: Path) -> None:
     lines = iter(["@r1", "ACGT", "+", "IIII"])
     with patch("muc_one_span.tools.run_tool_iter", return_value=lines) as tool:
         bam = list(read_input(tmp_path / "a.bam"))
-    tool.assert_called_once_with(["samtools", "fastq", "-F", "0x900", str(tmp_path / "a.bam")])
+    tool.assert_called_once_with(
+        ["samtools", "fastq", "-T", "dx,qs", "-F", "0x900", str(tmp_path / "a.bam")]
+    )
     for got in (
         list(read_input(tmp_path / "a.fastq")),
         list(read_input(tmp_path / "a.fastq.gz")),
@@ -468,3 +470,24 @@ def test_report_igv_without_session_removes_the_intermediate_folder(tmp_path: Pa
     check.assert_called_once_with(["minimap2", "samtools", "create_report"])
     preflight.assert_called_once()
     assert (out / "report.html").exists() and not (out / "igv").exists()
+
+
+def test_located_site_formats_flank_and_vntr_sites() -> None:
+    from muc_one_span.hybrid.engine import located_site
+
+    assert (
+        located_site({"site": ("flank_left", 37), "major": "G", "minor": "A", "af": 0.5}, 60)
+        == "unresolved heterozygous site in flank_left at offset 37 bp ('G'>'A', AF 0.5)"
+    )
+    assert (
+        located_site({"site": ("flank_right", 20), "major": "A", "minor": "C", "af": 0.25}, 60)
+        == "unresolved heterozygous site in flank_right at offset 20 bp ('A'>'C', AF 0.25)"
+    )
+    assert (
+        located_site({"site": ("col", 60), "major": "A", "minor": "C", "af": 0.5}, 60)
+        == "unresolved heterozygous site at repeat 2 (col 'A'>'C', AF 0.5)"
+    )
+    assert (
+        located_site({"site": ("ins", 60), "major": "", "minor": "A", "af": 0.3}, 60)
+        == "unresolved heterozygous site at repeat 1 (ins ''>'A', AF 0.3)"
+    )

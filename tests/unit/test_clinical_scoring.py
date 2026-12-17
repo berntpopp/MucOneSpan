@@ -577,3 +577,9 @@ def test_prediction_iupac_ambiguity_is_a_difference_not_missing_evidence(
     )
     with pytest.raises(ValueError, match="sequence truth"):
         scoring.validate_truth(cohort[1], cohort[0])
+
+
+def test_validate_truth_reexported_from_clinical_truth():
+    from muc_one_span.clinical_truth import validate_truth
+
+    assert scoring.validate_truth is validate_truth

@@ -106,3 +106,72 @@ def test_non_string_depth_basis_fails_closed_with_a_reason(basis: object) -> Non
 def test_unhashable_depth_status_fails_closed() -> None:
     info = {"depth_status": ["low"], "depth_basis": "spanning_reads"}
     assert depth_gate_failure(info) == "['low']"
+
+
+def test_has_confirmed_pathogenic_mutation() -> None:
+    from muc_one_span.clinical_gates import has_confirmed_pathogenic_mutation
+
+    adequate = {
+        "reads": 100,
+        "depth_status": "adequate",
+        "depth_basis": "spanning_reads",
+    }
+    supported_dupc = {
+        "frameshift": True,
+        "template_match": True,
+        "mutation_name": "dupC",
+        "produces_muc1_fs": True,
+        "reading_frame_shift": "+1_mod3",
+        "localization_status": "resolved",
+        "read_support": {"status": "supported"},
+    }
+    assert has_confirmed_pathogenic_mutation(
+        {
+            "alleles": {"allele_1": adequate, "allele_2": adequate},
+            "classifications": {"allele_1": {"mutations": [supported_dupc]}},
+        }
+    )
+    assert not has_confirmed_pathogenic_mutation(
+        {
+            "alleles": {
+                "allele_1": {**adequate, "depth_status": "insufficient"},
+                "allele_2": adequate,
+            },
+            "classifications": {"allele_1": {"mutations": [supported_dupc]}},
+        }
+    )
+    assert not has_confirmed_pathogenic_mutation(
+        {
+            "alleles": {"allele_1": adequate},
+            "classifications": {
+                "allele_1": {"mutations": [{**supported_dupc, "compound_frameshift_review": True}]}
+            },
+        }
+    )
+    assert not has_confirmed_pathogenic_mutation(
+        {
+            "alleles": {"allele_1": adequate},
+            "classifications": {
+                "allele_1": {
+                    "mutations": [
+                        {
+                            "mutation_type": "benign_inframe",
+                            "mutation_name": "insCCC_benign",
+                            "template_match": True,
+                            "frameshift": False,
+                            "produces_muc1_fs": False,
+                            "reading_frame_shift": "in_frame",
+                            "localization_status": "exact",
+                            "read_support": {"status": "supported"},
+                        }
+                    ]
+                }
+            },
+        }
+    )
+    assert not has_confirmed_pathogenic_mutation(
+        {
+            "alleles": {"allele_1": {"reads": 10}, "allele_2": {"reads": 10}},
+            "classifications": {"allele_1": {"mutations": [supported_dupc]}},
+        }
+    )

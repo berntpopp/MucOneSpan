@@ -17,14 +17,16 @@ behaviour while it is still available.
 - A FASTQ run needs no external tool: minimap2, Clair3 and bcftools are not
   called. A BAM input still needs `samtools` to extract the primary reads.
 - `--clair3-model`, `--min-qual`, `--minimap2-preset`, `--platform`,
-  `--min-coverage`, `--threads`, `--mapping-timeout` and `--reference` only
-  apply to the ladder engine: the hybrid engine takes its thresholds from
-  `hybrid.*` (for example `hybrid.depth_adequate_spanning` and
-  `hybrid.min_peak_reads` instead of `--min-coverage`), runs single-threaded,
-  needs no platform and builds its own references. A custom dictionary or
-  reference layout therefore no longer needs `--reference` with the hybrid
-  engine. When a hybrid run gets one of these options on the command line, or
-  through a non-default value in a `--config` file, it prints
+  `--min-coverage`, `--mapping-timeout` (unless IGV alignment is requested), and
+  `--reference` only apply to the ladder engine: the hybrid engine takes its
+  thresholds from `hybrid.*` (for example `hybrid.depth_adequate_spanning` and
+  `hybrid.min_peak_reads` instead of `--min-coverage`), uses `--threads` to
+  parallelize anchor categorization, alignment projection, polishing, slippage
+  verification, and read-support evaluation, needs no platform, and builds its
+  own references. A custom dictionary or reference layout therefore no longer
+  needs `--reference` with the hybrid engine. When a hybrid run gets one of the
+  ladder-only options on the command line, or through a non-default value in a
+  `--config` file, it prints
   `Warning: <option> is ignored by the hybrid engine; use --engine ladder (deprecated)`
   on stderr and records the option in `summary.json["ignored_options"]` and
   `run_configuration.json["ignored_options"]` (additive). A hybrid run records
@@ -34,11 +36,15 @@ behaviour while it is still available.
   (0.17.0 rejected it). The reads are aligned to the flanked polished consensus
   for display (mutated units restored to their canonical parents, so the variant
   reads show the change), and detected mutations appear as an IGV track; see the
-  configuration guide. `--threads` and `--mapping-timeout` then apply to that
-  alignment and are not reported as ignored.
-- `--assay {amplicon,genomic}` is recorded for provenance only
-  (`summary["hybrid"]["assay"]`); it does not change any setting and is not
-  auto-detected.
+  configuration guide. `--mapping-timeout` then also applies to that alignment and
+  is not reported as ignored.
+- `--assay {amplicon,genomic}` is recorded in `summary["hybrid"]["assay"]` and
+  is not auto-detected: `amplicon` (default) applies primer masking
+  (`hybrid.amplicon_primer_guard_bp`) around flanking SNPs (including
+  `rs4072037`) and PCR-artifact relaxations (dimer, whole-unit slippage, and
+  inter-allele smear handling), whereas `genomic` evaluates full flanks
+  (`hybrid.flank_slice_bp`), disables PCR-only relaxations, and flags diploid
+  coverage skew above `hybrid.genomic_skew_ratio_threshold`.
 
 ### The ladder engine is deprecated
 

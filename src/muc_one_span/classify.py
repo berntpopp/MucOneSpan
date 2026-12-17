@@ -514,21 +514,52 @@ def classify_sequence(
         {"repeats": repeats, "mutations_detected": mutations},
         repeat_dict,
     )
-    for mutation in mutations:
+    fs_muts = [
+        m
+        for m in mutations
+        if m.get("frameshift")
+        or (isinstance(m.get("net_indel_bases"), int) and m["net_indel_bases"] % 3 != 0)
+    ]
+    non_plus1_cis_to_plus1 = (
+        len(fs_muts) >= 2
+        and fs_result.reading_frame_shift == "+1_mod3"
+        and fs_result.cis_frame_concordant
+        and all(
+            reading_frame_shift_label(int(m.get("net_indel_bases", 0))) != "+1_mod3"
+            for m in fs_muts
+        )
+    )
+    cumulative_indel = 0
+    for mutation in sorted(mutations, key=lambda m: int(m.get("repeat_index", 0))):
+        delta = int(mutation.get("net_indel_bases", 0))
+        cumulative_indel += delta
+        event_frame = mutation.get("reading_frame_shift") or reading_frame_shift_label(delta)
+        mutation["event_reading_frame_shift"] = event_frame
+        mutation["cumulative_net_indel_bases"] = cumulative_indel
+        mutation["cumulative_reading_frame_shift"] = reading_frame_shift_label(cumulative_indel)
         mutation["localization_status"] = (
             "ambiguous" if mutation["repeat_index"] >= uncertain_index else "resolved"
         )
         is_fs = bool(mutation.get("frameshift"))
-        mutation["produces_muc1_fs"] = bool(
-            is_fs
-            and mutation.get("reading_frame_shift") == "+1_mod3"
-            and fs_result.produces_muc1_fs
+        if is_fs and non_plus1_cis_to_plus1:
+            mutation["reading_frame_shift"] = fs_result.reading_frame_shift
+            mutation["produces_muc1_fs"] = fs_result.produces_muc1_fs
+        else:
+            mutation["produces_muc1_fs"] = bool(
+                is_fs
+                and mutation.get("reading_frame_shift") == "+1_mod3"
+                and fs_result.produces_muc1_fs
+            )
+        mutation["compound_muc1_fs"] = bool(is_fs and fs_result.compound_muc1_fs)
+        mutation["compound_frameshift_review"] = bool(
+            is_fs and fs_result.compound_frameshift_review
         )
         mutation["premature_stop_before_canonical_ptc"] = bool(
             is_fs and fs_result.premature_stop_before_canonical_ptc
         )
         mutation["ptc_in_exon2"] = fs_result.ptc_in_exon2
         mutation["ptc_offset_post_vntr_bp"] = fs_result.ptc_offset_post_vntr_bp
+        mutation["ptc_status"] = fs_result.ptc_status
     result.update(
         {
             "sequence_length": len(sequence),
@@ -554,6 +585,11 @@ def classify_sequence(
                 else "insufficient_evidence"
             ),
             "confidence_semantics": "heuristic_dictionary_fit_not_probability",
+            "reading_frame_shift": fs_result.reading_frame_shift,
+            "ptc_status": fs_result.ptc_status,
+            "compound_muc1_fs": fs_result.compound_muc1_fs,
+            "compound_frameshift_review": fs_result.compound_frameshift_review,
+            "cis_frame_concordant": fs_result.cis_frame_concordant,
             "muc1_fs": fs_result.to_dict(),
         }
     )

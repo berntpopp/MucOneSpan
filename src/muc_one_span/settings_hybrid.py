@@ -372,6 +372,11 @@ class HybridSettings:
     polish_max_reads: int = 120
     polish_partial_min_units: float = 1.0
     qc_residual_max_reads: int = 200
+    # Wave-2 streaming reservoir cap, primer-guarded flank slices, and genomic skew guard.
+    max_spanning_reads_cap: int = 12000
+    flank_slice_bp: int = 80
+    amplicon_primer_guard_bp: int = 25
+    genomic_skew_ratio_threshold: float = 3.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -540,3 +545,9 @@ class HybridSettings:
         _number("hybrid.event_max_alternative_frac", self.event_max_alternative_frac, 0, 1)
         _integer("hybrid.event_min_reads", self.event_min_reads, 1)
         _number("hybrid.event_min_alt_frac", self.event_min_alt_frac, 0, 1)
+        _integer("hybrid.max_spanning_reads_cap", self.max_spanning_reads_cap, 1)
+        _integer("hybrid.flank_slice_bp", self.flank_slice_bp, 0)
+        _integer("hybrid.amplicon_primer_guard_bp", self.amplicon_primer_guard_bp, 0)
+        _number("hybrid.genomic_skew_ratio_threshold", self.genomic_skew_ratio_threshold, 1.0)
+        if self.genomic_skew_ratio_threshold <= 1.0:
+            raise ValueError("hybrid.genomic_skew_ratio_threshold must be > 1.0")
