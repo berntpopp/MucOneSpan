@@ -210,8 +210,13 @@ def _run_site_tier(split: PhaseResult, single_peak: bool) -> PhaseResult:
 
 
 def located_site(candidate: dict[str, Any], unit_bp: int) -> str:
-    """Gate reason naming an unresolved heterozygous site by its 1-based repeat unit."""
+    """Gate reason naming an unresolved heterozygous site by its repeat unit or flank offset."""
     kind, pos = candidate["site"]
+    if kind in ("flank_left", "flank_right"):
+        return (
+            f"unresolved heterozygous site in {kind} at offset {pos} bp "
+            f"({candidate['major']!r}>{candidate['minor']!r}, AF {candidate['af']})"
+        )
     return (
         f"unresolved heterozygous site at repeat {site_repeat(kind, pos, unit_bp)} "
         f"({kind} {candidate['major']!r}>{candidate['minor']!r}, AF {candidate['af']})"

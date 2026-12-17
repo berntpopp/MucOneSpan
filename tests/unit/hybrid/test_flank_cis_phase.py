@@ -494,3 +494,60 @@ def test_run_excess_strand_counts_and_muc1_fs_preserved() -> None:
     )
     assert fs.produces_muc1_fs is True
     assert fs.muc1_fs_translated_aa > 0
+
+
+def test_project_flank_side_records_phred_zero_and_blocks_low_qual_site() -> None:
+    """Phred 0 ('!') is recorded on both exact and aligned flank paths and fails quality gating."""
+    from muc_one_span.hybrid.allele_fields import project_flank_side
+
+    ref = str(synth.RD.flanking_left[-80:]).upper()
+    ref_rev = ref[::-1]
+    allowed = {37}
+
+    # Exact fast-path with Phred 0 ('!') at every position
+    row_exact, q_exact = project_flank_side(
+        ref, "!" * len(ref), ref_rev, "flank_left", allowed, reverse=True
+    )
+    assert row_exact[("flank_left", 37)] == ref_rev[36]
+    assert q_exact[("flank_left", 37)] == 0
+
+    # Edlib alignment path (SNP at -37) with Phred 0 ('!')
+    lf_a = _mutated_left_flank(80, 37, "A").upper()
+    row_aln, q_aln = project_flank_side(
+        lf_a, "!" * len(lf_a), ref_rev, "flank_left", allowed, reverse=True
+    )
+    assert row_aln[("flank_left", 37)] == "A"
+    assert q_aln[("flank_left", 37)] == 0
+
+    # End-to-end: all minor carriers at Phred 0 ('!') must be rejected by _flank_qual_ok
+    vntr = synth.allele(INNER_45U)
+    rf_ref = synth.RD.flanking_right[:80]
+    ph0_reads = _genomic_reads(
+        "ph0", vntr, 24, left_template=lf_a, right_template=rf_ref, err=0.0, seed=15, qual_phred=0
+    ) + _genomic_reads(
+        "hq", vntr, 56, left_template=ref, right_template=rf_ref, err=0.0, seed=16, qual_phred=30
+    )
+    res_ph0 = split_by_linked_sites(vntr, ph0_reads, S, random.Random(S.seed), repeat_dict=synth.RD)
+    assert res_ph0.basis == "none"
+
+
+def test_flank_consensus_tie_breaks_modal_len_deterministically() -> None:
+    """Equal-count flank lengths >= 0.8 * max_len pick the longer modal length regardless of order."""
+    from muc_one_span.hybrid.allele_fields import _flank_consensus
+
+    vntr = synth.allele(INNER_45U)
+    lf_long = str(synth.RD.flanking_left[-80:]).upper()
+    lf_short = str(synth.RD.flanking_left[-70:]).upper()
+    rf_long = str(synth.RD.flanking_right[:80]).upper()
+    rf_short = str(synth.RD.flanking_right[:70]).upper()
+
+    left_reads = [
+        _make_span("a", vntr, "+", left_flank=lf_short, right_flank=rf_short),
+        _make_span("b", vntr, "+", left_flank=lf_short, right_flank=rf_short),
+        _make_span("c", vntr, "+", left_flank=lf_long, right_flank=rf_long),
+        _make_span("d", vntr, "+", left_flank=lf_long, right_flank=rf_long),
+    ]
+    assert _flank_consensus(left_reads, "left_flank", reverse=True) == lf_long
+    assert _flank_consensus(list(reversed(left_reads)), "left_flank", reverse=True) == lf_long
+    assert _flank_consensus(left_reads, "right_flank", reverse=False) == rf_long
+    assert _flank_consensus(list(reversed(left_reads)), "right_flank", reverse=False) == rf_long

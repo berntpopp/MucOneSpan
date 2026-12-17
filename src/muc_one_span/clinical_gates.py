@@ -382,3 +382,52 @@ def allele_gate_reasons(info: Any, label: str, *, assessed: bool = True) -> list
     if genotype in _GENOTYPE_REASONS:
         reasons.append(f"{label}: {_GENOTYPE_REASONS[genotype]}.")
     return reasons
+
+
+def _legacy_min_total_reads(summary: Mapping[str, Any]) -> int:
+    config = summary.get("configuration")
+    settings = config.get("settings") if isinstance(config, Mapping) else None
+    cd = settings.get("clinical_decision") if isinstance(settings, Mapping) else None
+    if isinstance(cd, Mapping):
+        val = cd.get("legacy_min_total_reads")
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return DEFAULT_SETTINGS.clinical_decision.legacy_min_total_reads
+
+
+def has_confirmed_pathogenic_mutation(summary: Mapping[str, Any]) -> bool:
+    """Return True when at least one mutation passes all pathogenic and carrier-depth gates."""
+    classifications = summary.get("classifications")
+    if not isinstance(classifications, Mapping):
+        return False
+    alleles = summary.get("alleles")
+    a1_raw = alleles.get("allele_1") if isinstance(alleles, Mapping) else None
+    a2_raw = alleles.get("allele_2") if isinstance(alleles, Mapping) else None
+    a1 = dict(a1_raw) if isinstance(a1_raw, Mapping) else {}
+    a2 = dict(a2_raw) if isinstance(a2_raw, Mapping) else {}
+    carriers = {"allele_1": a1, "allele_2": a2}
+    assessed = depth_assessed([a1, a2])
+    total_reads = (a1.get("reads", 0) or 0) + (a2.get("reads", 0) or 0)
+    low_coverage = (
+        not assessed and total_reads < _legacy_min_total_reads(summary) and (bool(a1) or bool(a2))
+    )
+    if low_coverage:
+        return False
+    for allele_key, acls in classifications.items():
+        if not isinstance(acls, Mapping):
+            continue
+        if depth_gate_failure(carriers.get(allele_key) or {}, assessed=assessed) is not None:
+            continue
+        allele_mfs = acls.get("muc1_fs") if isinstance(acls.get("muc1_fs"), Mapping) else None
+        muts = acls.get("mutations") or acls.get("mutations_detected")
+        if not isinstance(muts, Sequence) or isinstance(muts, (str, bytes)):
+            continue
+        for mut in muts:
+            if not isinstance(mut, Mapping):
+                continue
+            mut_copy = dict(mut)
+            mut_copy["allele"] = allele_key
+            inherit_allele_muc1_fs(mut_copy, allele_mfs)
+            if not is_benign_in_frame(mut_copy) and not mutation_blockers(mut_copy):
+                return True
+    return False

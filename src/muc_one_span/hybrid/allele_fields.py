@@ -129,7 +129,8 @@ def _flank_consensus(span_reads: Sequence[Any], attr: str, *, reverse: bool) -> 
     if not items:
         return ""
     max_len = max(len(s) for _, _, s in items)
-    modal_len = Counter(len(s) for _, _, s in items if len(s) >= 0.8 * max_len).most_common(1)[0][0]
+    len_counts = Counter(len(s) for _, _, s in items if len(s) >= 0.8 * max_len)
+    modal_len = min(len_counts.items(), key=lambda kv: (-kv[1], -kv[0]))[0]
     items.sort(key=lambda it: (abs(len(it[2]) - modal_len), it[0], it[1], it[2]))
     oriented = [s[::-1] if reverse else s for _, _, s in items[:_FLANK_CONSENSUS_MAX_READS]]
     seed = oriented[0]
@@ -204,7 +205,7 @@ def project_flank_side(
         for pos in range(1, len(oriented) + 1):
             if pos in allowed:
                 row[(kind, pos)] = oriented[pos - 1]
-                if q_oriented and (ph := ord(q_oriented[pos - 1]) - _PHRED_OFFSET) > 0:
+                if q_oriented and (ph := ord(q_oriented[pos - 1]) - _PHRED_OFFSET) >= 0:
                     qrow[(kind, pos)] = ph
         return row, qrow
     res = edlib.align(oriented, ref_oriented, mode="SHW", task="path")
@@ -217,7 +218,7 @@ def project_flank_side(
             for k in range(length):
                 if (pos := ti + k + 1) in allowed:
                     row[(kind, pos)] = oriented[qi + k]
-                    if q_oriented and (ph := ord(q_oriented[qi + k]) - _PHRED_OFFSET) > 0:
+                    if q_oriented and (ph := ord(q_oriented[qi + k]) - _PHRED_OFFSET) >= 0:
                         qrow[(kind, pos)] = ph
             ti, qi = ti + length, qi + length
         elif op == "I":

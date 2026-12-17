@@ -27,8 +27,10 @@ muconespan run \
 
 `run` stays registered as `muconespan run` (it moved internally to its own
 module, `cli_run.py`, without changing the command or its import path).
-The hybrid engine is the default since 0.17.0 and does not accept
-`--report-igv`; see the
+The hybrid engine is the default since 0.17.0, parallelizes across `--threads`,
+applies `--assay` (`amplicon` vs `genomic`), and accepts `--report-igv embedded|sidecar`
+and `--igv-session` (requiring `minimap2`, `samtools`, and for `--report-igv`
+`create_report`). See the
 [configuration guide](../guides/configuration.md#hybrid-engine)
 for every `hybrid.*` setting and dependency note, and
 [Known Limitations](../reference/limitations.md#hybrid-engine)

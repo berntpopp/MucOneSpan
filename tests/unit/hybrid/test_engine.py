@@ -470,3 +470,24 @@ def test_report_igv_without_session_removes_the_intermediate_folder(tmp_path: Pa
     check.assert_called_once_with(["minimap2", "samtools", "create_report"])
     preflight.assert_called_once()
     assert (out / "report.html").exists() and not (out / "igv").exists()
+
+
+def test_located_site_formats_flank_and_vntr_sites() -> None:
+    from muc_one_span.hybrid.engine import located_site
+
+    assert (
+        located_site({"site": ("flank_left", 37), "major": "G", "minor": "A", "af": 0.5}, 60)
+        == "unresolved heterozygous site in flank_left at offset 37 bp ('G'>'A', AF 0.5)"
+    )
+    assert (
+        located_site({"site": ("flank_right", 20), "major": "A", "minor": "C", "af": 0.25}, 60)
+        == "unresolved heterozygous site in flank_right at offset 20 bp ('A'>'C', AF 0.25)"
+    )
+    assert (
+        located_site({"site": ("col", 60), "major": "A", "minor": "C", "af": 0.5}, 60)
+        == "unresolved heterozygous site at repeat 2 (col 'A'>'C', AF 0.5)"
+    )
+    assert (
+        located_site({"site": ("ins", 60), "major": "", "minor": "A", "af": 0.3}, 60)
+        == "unresolved heterozygous site at repeat 1 (ins ''>'A', AF 0.3)"
+    )

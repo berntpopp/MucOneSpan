@@ -67,7 +67,7 @@ scientific defaults, not recommendations to tune against a validation sample.
 
 | Section.field | Default | Meaning and validation |
 | --- | --- | --- |
-| `run.threads` | `4` | Per-tool thread setting; integer >=1, not a process-tree CPU cap. |
+| `run.threads` | `4` | Thread count for hybrid-engine stages and external tools; integer >=1, not a process-tree CPU cap. |
 | `run.platform` | `"hifi"` | `hifi` or `ont`. |
 | `run.min_coverage` | `10` | Minimum coverage used for allele selection; integer >=1. |
 | `run.min_qual` | `5` | VCF QUAL filtering threshold; finite number >=0. |
@@ -243,29 +243,35 @@ muconespan run \
   --assay amplicon
 ```
 
-`--engine` is `hybrid` (default) or `ladder` (`run.engine`, deprecated); `--assay` is `amplicon` or
-`genomic` (`run.assay`) and is recorded for provenance
-(`summary["hybrid"]["assay"]`) -- it does not change any `hybrid.*` default
-and is never auto-detected. With `--report-igv embedded|sidecar` a hybrid run
-aligns each allele's assigned reads for display to that flanked allele consensus
-with its mutated units restored to their canonical parents
+`--engine` is `hybrid` (default) or `ladder` (`run.engine`, deprecated); `--assay` is `amplicon`
+(default) or `genomic` (`run.assay`), recorded in `summary["hybrid"]["assay"]` and never
+auto-detected. Under `amplicon`, the hybrid engine masks outer primer bases
+(`hybrid.amplicon_primer_guard_bp`) around flanking SNPs (including `rs4072037`) and enables
+PCR-artifact handling (`dimer_recognition`, `slippage_recognition`, `smear_test_inter_allele`);
+under `genomic`, it evaluates full flank slices (`hybrid.flank_slice_bp`), disables PCR-only
+handling, and flags diploid stoichiometry skew (`hybrid.genomic_skew_ratio_threshold`).
+With `--report-igv embedded|sidecar` a hybrid run aligns each allele's assigned reads for display
+to that flanked allele consensus with its mutated units restored to their canonical parents
 (`hybrid.igv_minimap2_preset`, needs `minimap2`, `samtools` and `create_report`)
-and adds a **Detected mutations** track; it then uses `--threads` and
-`--mapping-timeout` for that alignment. The ladder-only options
+and adds a **Detected mutations** track; `--mapping-timeout` then applies to that alignment
+and is not reported as ignored. `--threads` (`run.threads`) parallelizes hybrid anchor
+categorization, alignment projection, polishing, slippage verification, read-support evaluation,
+and optional IGV alignment. The ladder-only options
 `--clair3-model`, `--min-qual`, `--minimap2-preset`, `--platform`,
-`--min-coverage`, `--threads`, `--mapping-timeout` and `--reference` (and their
+`--min-coverage`, `--mapping-timeout` (without IGV alignment) and `--reference` (and their
 `run.*` values) are unused by the hybrid path: the engine takes its thresholds
-from `hybrid.*`, runs single-threaded, needs no platform and builds its own
+from `hybrid.*`, needs no platform and builds its own
 references (a custom dictionary or layout therefore needs no `--reference`).
 Given on the command line or with a non-default configuration value, each
 prints a warning and is listed in `summary.json["ignored_options"]` and
 `run_configuration.json["ignored_options"]`. BAM input is streamed through
-`samtools fastq` without a region, so subset a WGS BAM to the MUC1 locus first.
+`samtools fastq` (preserving `dx,qs` tags for duplex prioritization) without a region,
+so subset a WGS BAM to the MUC1 locus first.
 
 | Section.field | Default | Meaning and validation |
 | --- | --- | --- |
 | `run.engine` | `"hybrid"` | `"hybrid"` or `"ladder"`. `ladder` is deprecated: a ladder run prints a warning and records it in `summary.json["deprecations"]`; it is removed no earlier than the next minor release. |
-| `run.assay` | `"amplicon"` | `"amplicon"` or `"genomic"`; library type, recorded only. |
+| `run.assay` | `"amplicon"` | `"amplicon"` or `"genomic"`; controls primer masking, PCR-artifact handling (`dimer_recognition`, `slippage_recognition`, `smear_test_inter_allele`), and genomic diploid stoichiometry skew checks (`genomic_skew_ratio_threshold`), and is recorded in `summary["hybrid"]["assay"]`. |
 
 ### Dependencies
 
@@ -305,6 +311,9 @@ no hardcoded thresholds in the hybrid engine.
 | `hybrid.flank_anchor_bp` | `30` | Ladder flank length used as a fallback anchor when a motif anchor cannot be found; integer >=1. |
 | `hybrid.flank_anchor_edit_divisor` | `4` | Divides `anchor_max_edits` to derive the flank-anchor edit budget; integer >=1. |
 | `hybrid.flank_anchor_edit_floor` | `2` | Minimum flank-anchor edit budget (`max(floor, anchor_max_edits // divisor)`); integer >=0. |
+| `hybrid.max_spanning_reads_cap` | `12000` | Maximum spanning reads retained in the binned order-invariant streaming bottom-k reservoir; exact raw spanning and per-bin totals stay recorded in `summary["hybrid"]["read_categories"]` alongside `reservoir_downsampled`; integer >=1. |
+| `hybrid.flank_slice_bp` | `80` | Maximum flank bases extracted outside the left and right VNTR anchors (`left_flank`, `right_flank`) for flanking SNP cis-phasing and `rs4072037` calling; integer >=0. |
+| `hybrid.amplicon_primer_guard_bp` | `25` | Outer read flank bases masked on each side when `run.assay == "amplicon"` to prevent PCR primers from fabricating flanking SNP or `rs4072037` calls (`0` under `run.assay == "genomic"`); integer >=0. |
 
 #### Length model (S2)
 
@@ -333,6 +342,12 @@ no hardcoded thresholds in the hybrid engine.
 | `hybrid.smear_test_inter_allele` | `true` | Also run the smear test on the candidates between two accepted peaks when the shorter allele is the top peak (smear below the longer allele), over the region from the shorter allele's window edge to `smear_short_product_units` below the longer allele. Only `support_below_threshold` candidates are re-judged; a significant candidate stays gate-relevant, a `max_alleles` third peak is never relabelled. Rejected entries from a smear test carry `smear_region` (`below_top` or `inter_allele`); boolean. |
 | `hybrid.dimer_recognition` | `true` | Recognise PCR dimer products: spanning reads with an internal motif-9 -> motif-1 amplicon junction (found with `anchor_max_edits`) whose two parts each fall in an accepted peak's assignment window. They are removed before the final peak fit, never join an allele (consensus, phasing, read support) and are recorded as a `dimer` rejected peak (not gate-relevant) with `parent_units`; boolean. |
 | `hybrid.dimer_max_parent_frac` | `0.05` | Most dimer reads a parent pair may have, as a fraction of the smaller parent's support, to count as a minority artefact (dev maximum 0.016). Above it the pair is left unexplained and stays gate-relevant; number in [0,1]. |
+| `hybrid.slippage_recognition` | `true` | Recognise whole-unit PCR slippage shadow peaks (`-2u`, `-1u`, `+1u` relative to an accepted parent peak) verified structurally and by sequence concordance against the reconstructed parent consensuses, relabelling verified shadows to `pcr_slippage` (never active under `run.assay == "genomic"`). Fail-closed otherwise; boolean. |
+| `hybrid.slippage_max_parent_frac_minus1` | `0.25` | Maximum `-1u` slippage read fraction relative to the matched parent peak's support; number in [0,1]. |
+| `hybrid.slippage_max_parent_frac_minus2` | `0.08` | Maximum `-2u` slippage read fraction relative to the matched parent peak's support (<= `slippage_max_parent_frac_minus1`); number in [0,1]. |
+| `hybrid.slippage_max_parent_frac_plus1` | `0.05` | Maximum `+1u` slippage read fraction relative to the matched parent peak's support; number in [0,1]. |
+| `hybrid.slippage_verify_max_reads` | `40` | Maximum shadow-peak reads sampled for parent-relative slippage verification; integer >=1. |
+| `hybrid.slippage_min_concordance` | `0.90` | Minimum parent-consensus concordance required to accept a whole-unit shadow peak as `pcr_slippage`; number in [0,1]. |
 | `hybrid.smear_guard_top_frac` | `0.5` | Read-support guard: a below-top or inter-allele length candidate holding at least this fraction of the top peak's reads is never smear-tested and faces the allele support rules instead (accepted, or gate-relevant), so the smear relabelling can never absorb a peak with allele-like support. It closes a false NEGATIVE: a real 93-unit allele with 0.99 x the top's reads, 2.9 units below a 96-unit top, was relabelled smear because its background side next to the top was clipped to a 0.36 bp sliver with no reads (the variant-carrying allele was lost). Smear clusters on the v4 dev/val panels reached at most 0.085 x the top; on the synthetic homozygous-smear grid 0.2 made low-depth debris gate-relevant in 30% of seeds (D=60, smear 0.54) and 0.3 passed; 0.5 keeps a margin. Number in (0, 1]. |
 
 #### POA draft and polishing (S3, S7)
@@ -433,15 +448,17 @@ no hardcoded thresholds in the hybrid engine.
 | `hybrid.polish_partial_min_units` | `1.0` | Minimum trimmed length, in repeat units, for an assigned non-spanning fragment to join the polishing pileup; number >=0. |
 | `hybrid.qc_residual_max_reads` | `200` | Maximum spanning members sampled per allele for residual QC; integer >=1. |
 | `hybrid.max_unassigned_spanning_fraction` | `0.2` | Above this fraction of spanning reads assigned to no allele, sample `selection_status` becomes `unresolved_unassigned_spanning`; number in [0,1]. |
+| `hybrid.genomic_skew_ratio_threshold` | `3.0` | Minimum diploid read-count ratio (`max(n1, n2) / min(n1, n2)` over spanning + assigned reads across two alleles) under `run.assay == "genomic"` above which `summary["hybrid"]["genomic_stoichiometry_skew"]` emits a non-blocking stoichiometry warning; finite number strictly > 1.0. |
 | `hybrid.seed` | `1` | Seed for `random.Random` used by every random choice in the engine (POA/phase-table/reassignment sampling); deterministic given the same reads and settings; integer >=0. |
 
 ### Evidence fields
 
 Per-allele, `depth_status` is `adequate`/`low`/`insufficient` from
 `spanning_reads` alone (the genomic assay currently uses the **same**
-thresholds as amplicon; `--assay genomic` records the library type but does
-not lower them, so a low-molecule WGS run can legitimately show `low` or
-`insufficient` depth even when the pipeline behaves correctly). Sample
+thresholds as amplicon; `--assay genomic` keeps these depth gates rather than
+lowering them, while evaluating full flanks, disabling PCR-only relaxations, and
+checking diploid coverage skew, so a low-molecule WGS run can legitimately show
+`low` or `insufficient` depth even when the pipeline behaves correctly). Sample
 `selection_status` is `"resolved"` or one of eight `"unresolved_*"` reasons
 (`unresolved_max_alleles`, `unresolved_single_site`,
 **`unresolved_group_size`** -- a linked-site split whose smaller group falls
@@ -504,6 +521,37 @@ because the ladder's `classify.py` `confidence`/`allele_confidence` (the
 dictionary-fit heuristic shown in `repeats.json`, the CLI's `confidence:`
 line and the HTML report's "Allele confidence" tile) is computed identically
 for both engines and carries no hybrid reconstruction evidence.
+
+**Exploratory flanking SNP cis-phasing & `rs4072037`** (`hybrid/allele_fields.py`):
+non-homopolymer columns in primer-safe `flank_slice_bp` slices can cis-phase
+equal-length alleles alongside VNTR sites. Per-allele `rs4072037` records
+(`summary["alleles"][allele]["rs4072037"]`, copied to `decision["rs4072037"]`)
+call the `-37 bp` upstream SNP (`G` -> `34_aa`, `A` -> `43_aa` predicted
+N-terminal isoform) when at least 5 reads cover `-37 bp` with `>= 0.7` allele
+support (`status`: `"assessed"`, `"unassessable_primer_overlap"` when
+`--assay amplicon` primer masking hides `-37 bp`, or
+`"unassessable_not_covered"`). Every `rs4072037` record carries
+`exploratory_research_use_only: true` and never modifies diagnostic calls or
+`muc1_fs` Exon-2 translation.
+
+**Exploratory subclonal QC** (`subclonal_qc.py`): when no confirmed pathogenic
+mutation passes the clinical gates, `summary["subclonal_qc"]` (and
+`decision["subclonal_qc"]`) extracts `+1 mod 3` mosaic/minor candidates in a
+3–30% VAF window from `run_minor`, `flank_subclone`, `unconfirmed_run_site`,
+and unconfirmed shadow peaks, each equipped with an exact two-sided 95%
+Clopper-Pearson confidence interval (`vaf_point_estimate`, `vaf_ci95_low`,
+`vaf_ci95_high`), read/strand counts, and optional `stutter_deconvolved_share`.
+Both the container and every candidate carry `exploratory_research_use_only: true`;
+any extracted candidate keeps the diagnostic banner fail-closed `INCONCLUSIVE`
+and never suppresses or vetoes a confirmed `PATHOGENIC` call.
+
+**Genomic stoichiometry skew** (`hybrid/engine.py`, `clinical_gates.py`): when
+`run.assay == "genomic"` and two reconstructed alleles have `min(n1, n2) > 0`
+with `max(n1, n2) / min(n1, n2) > hybrid.genomic_skew_ratio_threshold`,
+`summary["hybrid"]["genomic_stoichiometry_skew"]` records `ratio`, `threshold`,
+`allele_reads`, and `warning: true`, surfacing a non-blocking `"Quality caveat"`
+in `decision["warnings"]` and `decision["details"]` (never blocks `PATHOGENIC`
+or forces `INCONCLUSIVE`).
 
 ## Inspect and validate settings
 

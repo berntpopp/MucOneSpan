@@ -7,8 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Parent-relative PCR slippage verification (`hybrid/slippage*.py`):** Fail-closed
+  verification of whole-unit `-2u`/`-1u`/`+1u` PCR slippage peaks against reconstructed
+  parent consensuses (`hybrid.slippage_recognition`, `slippage_max_parent_frac_minus1`,
+  `slippage_max_parent_frac_minus2`, `slippage_max_parent_frac_plus1`,
+  `slippage_verify_max_reads`, `slippage_min_concordance`).
+- **Exon-2 `MUC1-fs` translation & benign in-frame support (`muc1_fs*.py`, `report.py`):**
+  Exact Exon-2 `MUC1-fs` protein translation and continuous evaluation scoring,
+  benign in-frame handling (`insCCC_benign`), short right-flank (`<95` bp) truncation
+  guard (`MUC1FS_MIN_RIGHT_FLANK_BP`), and fail-closed compound cis frameshift review
+  gates (`compound_muc1_fs`, `compound_frameshift_review`).
+- **Exploratory flanking SNP cis-phasing & `rs4072037` isoform calling
+  (`hybrid/allele_fields.py`, `hybrid/phase_sites.py`):** Primer-safe non-homopolymer
+  flanking SNP projection (including Phred quality gating and strand counts on
+  structured `unresolved_sites`) for cis-phasing equal-length alleles, plus phased
+  `-37 bp` `rs4072037` (`34_aa` vs `43_aa`) reporting (`exploratory_research_use_only: true`,
+  `unassessable_primer_overlap` when masked by amplicon primers).
+- **Exploratory `subclonal_qc` & genomic stoichiometry skew (`subclonal_qc.py`,
+  `clinical_gates.py`):** Extracts `+1 mod 3` mosaic/minor candidates (3–30% VAF window
+  with exact two-sided 95% Clopper-Pearson intervals, `exploratory_research_use_only: true`)
+  while preserving fail-closed `INCONCLUSIVE` invariants and suppressing `subclonal_qc`
+  when a confirmed `PATHOGENIC` call passes clinical gates; adds non-blocking
+  `genomic_stoichiometry_skew` warnings when `--assay genomic` diploid read ratios
+  exceed `hybrid.genomic_skew_ratio_threshold` (default `3.0`).
+- **Streaming bottom-k reservoir & `dx`/`qs` duplex priority (`hybrid/spans.py`,
+  `hybrid/reads_io.py`, `hybrid/polish.py`):** Binned order-invariant streaming reservoir
+  capped by `hybrid.max_spanning_reads_cap` (default `12000`, preserving exact raw
+  counts in `read_categories` and `reservoir_downsampled`), `samtools fastq -T dx,qs`
+  tag parsing, and deterministic duplex read prioritization during POA draft sampling.
+
 ### Changed
 
+- **Active `--assay {amplicon,genomic}` handling (`cli_run.py`, `hybrid/engine.py`,
+  `hybrid/spans.py`):** `--assay amplicon` (default) applies
+  `hybrid.amplicon_primer_guard_bp` (default `25`) primer masking and PCR-artifact
+  handling (`dimer_recognition`, `slippage_recognition`, `smear_test_inter_allele`),
+  whereas `--assay genomic` evaluates full `hybrid.flank_slice_bp` (default `80`)
+  flanks, disables PCR-only handling, and checks diploid coverage skew.
+- **Multi-threaded `--engine hybrid` (`deprecations.py`, `hybrid/engine.py`):**
+  `--threads` (`run.threads`) now parallelizes hybrid anchor categorization, alignment
+  projection, polishing, slippage verification, and read-support evaluation (no longer
+  reported as an ignored option), with bit-identical results across thread counts.
+- **Hybrid CPU/RSS optimizations (`hybrid/align.py`, `polish.py`, `evidence.py`):**
+  Exact-match and reverse-complement span fast-paths, converged `Columns` reuse across
+  polishing/residual QC/read-support, CIGAR-based `cigar_run_obs`, and `selected_features`
+  shortlisting, cutting `edlib` calls by 33%+, halving RSS, and achieving >2x speedup
+  at 4 threads.
+- **Repeat catalog parity (`data/repeats/repeats.json`, `scripts/sync_repeat_catalog.py`):**
+  Reconciled the bundled 36-repeat / 16-mutation MUC1 catalog and Exon-2 `flanking_hg38`
+  with MucOneUp and added standalone/sibling SHA-256 parity validation.
+- **Settings validation & documentation (#76, #79):** Added
+  `AlleleSelectionSettings.validate_repeat_length`, permitted
+  `dominance_zero_primary_extra_reads >= 0`, and documented equal-length ONT `dupC`
+  limitations on the deprecated ladder engine (`docs/reference/limitations.md`).
+- **Two-tier vulnerability audit (`Makefile`, `.github/workflows/test.yml`):** Split
+  `make security-check` into `security-check-runtime` (shipped runtime + extras on
+  Python 3.10+) and `security-check-full` (full workspace on Python >=3.11) using
+  `pip-audit --require-hashes --disable-pip --strict`, and upgraded vulnerable locked packages.
 - MucSim-Bench uses MucOneUp `ont_r10_sup_amplicon_v4` (per-strand error
   rates and whole-unit PCR stutter; MucOneUp #208, #210, #213) for `ont_amplicon_r10`
   and `ont_r10_genomic_v2` (per-strand error rates; MucOneUp #208) for
@@ -21,6 +78,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Ladder VCF informative depth floor (#70, `vcf.py`):** Added
+  `calling.haploid_min_informative_ad` (default `3`), rejecting negative `FORMAT/AD`
+  entries and rewriting unphased low-AD calls to `./.` with `FILTER=LowSupport` while
+  preserving phased genotypes.
+- **Clinical gating & polish-artefact isolation (`clinical_gates.py`,
+  `muc1_fs_summary.py`, `subclonal_qc.py`):** Prevented unsupported consensus-polish
+  artefacts and exploratory `subclonal_qc` findings from vetoing confirmed `PATHOGENIC`
+  calls while keeping compound cis frameshifts fail-closed.
 - `generate` sizes amplicon template counts for MucOneUp's whole-unit stutter,
   which turns `unit_stutter_rate` x units of the full products into stutter
   products (about 6% at 40 units with v4); cases otherwise fell short of the
