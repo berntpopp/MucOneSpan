@@ -26,15 +26,15 @@ _T = TypeVar("_T")
 
 def sample_reads(items: Sequence[_T], limit: int, rng: random.Random) -> list[_T]:
     """Return at most ``limit`` items, prioritizing ``is_duplex=True`` reads deterministically."""
-    if len(items) <= limit:
-        return list(items)
+    if limit <= 0 or not items:
+        return []
     duplex = [x for x in items if getattr(x, "is_duplex", False)]
     if not duplex:
-        return rng.sample(items, limit)
+        return rng.sample(items, min(limit, len(items)))
     if len(duplex) >= limit:
         return rng.sample(duplex, limit)
     simplex = [x for x in items if not getattr(x, "is_duplex", False)]
-    return duplex + rng.sample(simplex, limit - len(duplex))
+    return duplex + rng.sample(simplex, min(limit - len(duplex), len(simplex)))
 
 
 def draft_consensus(
@@ -74,8 +74,9 @@ def _projections(
     u_part = list(dict.fromkeys(partial))
     tasks = [(r, cons, False) for r in u_full] + [(r, cons, True) for r in u_part]
     if threads > 1 and len(tasks) >= _PARALLEL_PROJ_MIN:
+        chunk = max(1, min(16, len(tasks) // (threads * 2) or 1))
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            cols = list(pool.map(_project_one, tasks))
+            cols = list(pool.map(_project_one, tasks, chunksize=chunk))
     else:
         cols = [_project_one(task) for task in tasks]
     n_full = len(u_full)
@@ -232,6 +233,53 @@ def run_bounded(proj: Columns, cons: str, start: int, end: int) -> bool:
     if start > 0 and pcols[start - 1] != cons[start - 1]:
         return False
     return not (end < len(cons) and pcols[end] != cons[end])
+
+
+def extract_run_obs(
+    read: str,
+    proj: Columns,
+    run_fast: Sequence[tuple[Any, int, int, str, str | None, str | None]],
+    f: dict[Any, Any] | None,
+    want_clean: bool,
+    want_impure: bool,
+    diffs_out: list[tuple[Any, Any]] | None = None,
+) -> tuple[dict[Any, int], dict[Any, int]]:
+    """Extract clean and bounded-impure homopolymer-run lengths in one projection pass."""
+    pcols, pt2q = proj.cols, proj.t2q
+    c_row: dict[Any, int] = {}
+    i_row: dict[Any, int] = {}
+    for key, s, e, b, lb, rb in run_fast:
+        if (lb is None or pcols[s - 1] == lb) and (rb is None or pcols[e] == rb):
+            left = pt2q[s - 1] + 1 if s > 0 else pt2q[s]
+            right = pt2q[e]
+            obs = right - left if right > left else 0
+            if obs == 0 or (read[left] == b if obs == 1 else read.count(b, left, right) == obs):
+                if want_clean:
+                    c_row[key] = obs
+                if f is not None:
+                    val = (
+                        obs
+                        if (lb is not None and rb is not None)
+                        else read_run_length(read, pt2q, s, e, b)
+                    )
+                    f[key] = val
+                    if diffs_out is not None:
+                        diffs_out.append((key, val))
+                continue
+            if f is not None or want_impure:
+                run_len = read_run_length(read, pt2q, s, e, b)
+                if f is not None:
+                    f[key] = run_len
+                    if diffs_out is not None:
+                        diffs_out.append((key, run_len))
+                if want_impure:
+                    i_row[key] = run_len
+        elif f is not None:
+            run_len = read_run_length(read, pt2q, s, e, b)
+            f[key] = run_len
+            if diffs_out is not None:
+                diffs_out.append((key, run_len))
+    return c_row, i_row
 
 
 def _median_run_length(lengths: list[int], current: int) -> int:

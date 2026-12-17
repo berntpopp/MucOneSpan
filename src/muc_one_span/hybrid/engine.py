@@ -22,7 +22,7 @@ from typing import Any
 
 from muc_one_span.config import RepeatDictionary
 from muc_one_span.hybrid import allele_fields
-from muc_one_span.hybrid.align import Columns
+from muc_one_span.hybrid.align import Columns, map_concurrent
 from muc_one_span.hybrid.allele_fields import (
     PLOIDY,
     RESOLVED,
@@ -52,7 +52,13 @@ from muc_one_span.hybrid.known_events import (
     warn_blind_templates,
 )
 from muc_one_span.hybrid.lengths import LengthModel, fit_length_model
-from muc_one_span.hybrid.phase import PhaseResult, split_by_linked_sites
+from muc_one_span.hybrid.phase import (
+    PhaseResult,
+    quality_site,
+    quality_split_detail,
+    site_repeat,
+    split_by_linked_sites,
+)
 from muc_one_span.hybrid.phase_groups import explained_group
 from muc_one_span.hybrid.poa import PoaBackend, get_backend
 from muc_one_span.hybrid.polish import (
@@ -203,32 +209,13 @@ def _run_site_tier(split: PhaseResult, single_peak: bool) -> PhaseResult:
     return split
 
 
-def _site_repeat(kind: str, pos: int, unit_bp: int) -> int:
-    """1-based repeat unit owning ``(kind, pos)`` (3'-boundary insertions belong to the preceding unit)."""
-    idx = pos - 1 if kind == "ins" and pos > 0 else pos
-    return idx // unit_bp + 1
-
-
 def located_site(candidate: dict[str, Any], unit_bp: int) -> str:
     """Gate reason naming an unresolved heterozygous site by its 1-based repeat unit."""
     kind, pos = candidate["site"]
     return (
-        f"unresolved heterozygous site at repeat {_site_repeat(kind, pos, unit_bp)} "
+        f"unresolved heterozygous site at repeat {site_repeat(kind, pos, unit_bp)} "
         f"({kind} {candidate['major']!r}>{candidate['minor']!r}, AF {candidate['af']})"
     )
-
-
-def quality_site(site: dict[str, Any], unit_bp: int) -> dict[str, Any]:
-    """Report record of a site dropped as explained by a low-accuracy read subset."""
-    kind, pos = site["site"]
-    return {
-        "repeat": _site_repeat(kind, pos, unit_bp),
-        "kind": kind,
-        **{
-            k: site[k]
-            for k in ("major", "minor", "af", "af_high_quality", "quality_p", "af_bound_p")
-        },
-    }
 
 
 def _groups(
@@ -265,8 +252,8 @@ def _groups(
     ``quality_split`` and the caller keeps the selection unresolved. Neither quality
     rule drops a site carrying a dictionary event signature (``insertions``).
     """
-    out = _Phased()
     two_peaks = len(model.peaks) == PLOIDY
+    out = _Phased()
     for peak_idx, peak in enumerate(model.peaks):
         draft = _draft(peak.members, h, rng, backend)
         split = split_by_linked_sites(
@@ -282,6 +269,7 @@ def _groups(
             repeat_dict=repeat_dict,
         )
         sub: list[_Group] | None = None
+        qual_split: list[dict[str, Any]] = []
         if len(model.peaks) < PLOIDY:
             alternative = split.quality_single_event
             split, sub = _single_event(draft, peak.members, split, h, rng, backend)
@@ -290,75 +278,53 @@ def _groups(
                 if sub is not None:
                     split = promoted
                     split.quality_associated = alternative.quality_associated
-                    out.quality_split.extend(
+                    qual_split = [
                         quality_site(site, unit_bp) for site in alternative.quality_associated
-                    )
+                    ]
         split = _run_site_tier(split, single_peak=not two_peaks)
-        out.dropped.extend(quality_site(site, unit_bp) for site in split.quality_associated)
-        out.split_bases.append(split.basis)
-        if split.candidate is not None and (sub is not None or len(split.groups) == 1):
-            out.located.setdefault(split.basis, []).append(located_site(split.candidate, unit_bp))
-            if split.basis in UNCONFIRMED_SPLIT_STATUS:
-                rec = allele_fields.located_site(split.candidate, unit_bp)
-                rec["basis"] = split.basis
-                out.unresolved_records.append(rec)
+        dropped = [quality_site(site, unit_bp) for site in split.quality_associated]
+        cand = split.candidate if (sub is not None or len(split.groups) == 1) else None
+        excl: list[dict[str, Any]] = []
         if sub is None and len(split.groups) == 1:
             by_length = two_peaks and split.basis in ("none", RUN_MINOR_BASIS)
-            out.groups.append(
-                _Group(
-                    split.groups[0],
-                    "length" if by_length else split.basis,
-                    draft,
-                    peak_idx=peak_idx,
-                )
+            grp = _Group(
+                split.groups[0], "length" if by_length else split.basis, draft, peak_idx=peak_idx
             )
-            continue
-        if sub is None:
-            sub = [
-                _Group(g, split.basis, _draft(g, h, rng, backend), peak_idx=peak_idx)
-                for g in split.groups
-                if g
-            ]
+            basis, sub, leftover = split.basis, [grp], []
         else:
+            if sub is None:
+                sub = [
+                    _Group(g, split.basis, _draft(g, h, rng, backend), peak_idx=peak_idx)
+                    for g in split.groups
+                    if g
+                ]
+            else:
+                for g in sub:
+                    g.peak_idx = peak_idx
+            leftover = _reassign(split.unassigned, sub, h)
             for g in sub:
-                g.peak_idx = peak_idx
-        out.leftover.extend(_reassign(split.unassigned, sub, h))
-        for g in sub:
-            g.members.sort(key=lambda m: (m.name, m.seq, m.strand))
-        if two_peaks and split.basis == "linked_sites":
-            sub = _exclude_explained(sub, out, h, unit_bp)
+                g.members.sort(key=lambda m: (m.name, m.seq, m.strand))
+            if two_peaks and split.basis == "linked_sites":
+                hit = explained_group([g.members for g in sub], [g.draft for g in sub], h, unit_bp)
+                if hit is not None:
+                    index, record = hit
+                    leftover.extend(sub[index].members)
+                    excl.append(record)
+                    sub = [g for i, g in enumerate(sub) if i != index]
+            basis = split.basis
+        out.quality_split.extend(qual_split)
+        out.dropped.extend(dropped)
+        out.split_bases.append(basis)
+        if cand is not None:
+            out.located.setdefault(basis, []).append(located_site(cand, unit_bp))
+            if basis in UNCONFIRMED_SPLIT_STATUS:
+                rec = allele_fields.located_site(cand, unit_bp)
+                rec["basis"] = basis
+                out.unresolved_records.append(rec)
+        out.leftover.extend(leftover)
+        out.excluded.extend(excl)
         out.groups.extend(sub)
     return out
-
-
-def _exclude_explained(
-    sub: list[_Group], out: _Phased, h: HybridSettings, unit_bp: int
-) -> list[_Group]:
-    """Drop a linked group explained by low-accuracy reads from the allele count.
-
-    Its reads join no allele and are counted with the reads assigned to no allele
-    (``out.leftover``); the evidence goes to ``out.excluded`` (``phase_groups``).
-    """
-    hit = explained_group([g.members for g in sub], [g.draft for g in sub], h, unit_bp)
-    if hit is None:
-        return sub
-    index, record = hit
-    out.leftover.extend(sub[index].members)
-    out.excluded.append(record)
-    return [g for i, g in enumerate(sub) if i != index]
-
-
-def quality_split_detail(sites: list[dict[str, Any]]) -> str:
-    """Selection-detail sentence for a single-event split made after dropping sites."""
-    named = "; ".join(
-        f"repeat {s['repeat']} ({s['kind']} {s['major']!r}>{s['minor']!r}, AF {s['af']}, "
-        f"high-quality AF {s['af_high_quality']})"
-        for s in sites
-    )
-    return (
-        " The equal-length peak was split on its single event after dropping site(s) "
-        f"explained by low-accuracy reads: {named}; a negative call stays blocked."
-    )
 
 
 def _write_allele(output_dir: Path, name: str, cons: str, n_reads: int) -> Path:
@@ -382,9 +348,6 @@ def reconstruct_alleles(
     unit_bp = anchors.unit_bp
     cats = categorize_reads(read_input(input_path), anchors, h, assay=assay, threads=threads)
     cats.spanning.sort(key=lambda sp: (sp.name, sp.seq, sp.strand))
-    cats.left_anchored.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
-    cats.right_anchored.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
-    cats.internal_or_offtarget.sort(key=lambda rec: (rec.name, rec.seq, rec.qual))
     fit_h = (
         replace(
             h, dimer_recognition=False, slippage_recognition=False, smear_test_inter_allele=False
@@ -402,7 +365,16 @@ def reconstruct_alleles(
             if model.dimer_products
             else cats.spanning
         )
-        recognise_slippage(model, slippage_spans, h, unit_bp, repeat_dict=rd, backend=backend)
+        recognise_slippage(
+            model,
+            slippage_spans,
+            h,
+            unit_bp,
+            repeat_dict=rd,
+            backend=backend,
+            run_flank_check=False,
+            threads=threads,
+        )
     known = known_event_sites(rd, h)
     warn_blind_templates(known, h)
     phased = _groups(model, h, rng, backend, unit_bp, known, repeat_dict=rd, threads=threads)
@@ -428,63 +400,72 @@ def reconstruct_alleles(
         h,
         partial_names,
     )
-    polished: dict[str, tuple[str, dict[str, Any], float, list[dict[str, Any]]]] = {}
-    seqs: dict[str, str] = {}
-    projections: dict[str, dict[str, Columns]] = {}
-    for name, group in zip(names, kept, strict=True):
+    allele_rngs = [random.Random(rng.randrange(1 << 63)) for _ in kept]
+    allele_threads = threads if len(kept) < 2 or threads <= 2 else max(2, threads // 2)
+
+    def _polish_one(
+        item: tuple[str, _Group, random.Random],
+    ) -> tuple[str, tuple[str, dict[str, Any], float, list[dict[str, Any]]], dict[str, Columns]]:
+        name, group, a_rng = item
         partial = [
             trim_to_draft(r, refs[name], h.assign_flank_bp, len(group.draft))
-            for r in _cap(extra[name], h.polish_max_reads, rng)
+            for r in _cap(extra[name], h.polish_max_reads, a_rng)
         ]
-        polish_members = _cap(group.members, h.polish_max_reads, rng)
+        polish_members = _cap(group.members, h.polish_max_reads, a_rng)
         full_reads = [m.seq for m in polish_members]
-        full_strands = [m.strand for m in polish_members]
         partial_reads = [p for p in partial if len(p) >= h.polish_partial_min_units * unit_bp]
+        pkw: dict[str, Any] = {
+            "rounds": h.polish_rounds,
+            "hp_vote": h.hp_vote,
+            "insertion_majority_frac": h.polish_insertion_majority_frac,
+            "hp_min_run": h.hp_vote_min_run,
+            "full_strands": [m.strand for m in polish_members],
+        }
         # Real hybrid read-support evidence: reuses the exact reads that built/polished
         # ``cons`` (no extra rng.sample draws).
         if polish is _DEFAULT_POLISH:
             cons, info, concordance, allele_proj = polish_with_projections(
-                group.draft,
-                full_reads,
-                partial_reads,
-                rounds=h.polish_rounds,
-                hp_vote=h.hp_vote,
-                insertion_majority_frac=h.polish_insertion_majority_frac,
-                hp_min_run=h.hp_vote_min_run,
-                full_strands=full_strands,
-                threads=threads,
+                group.draft, full_reads, partial_reads, threads=allele_threads, **pkw
             )
         else:
-            cons, info = polish(
-                group.draft,
-                full_reads,
-                partial_reads,
-                rounds=h.polish_rounds,
-                hp_vote=h.hp_vote,
-                insertion_majority_frac=h.polish_insertion_majority_frac,
-                hp_min_run=h.hp_vote_min_run,
-                full_strands=full_strands,
+            cons, info = polish(group.draft, full_reads, partial_reads, **pkw)
+            concordance = consensus_concordance(
+                cons, full_reads, partial_reads, threads=allele_threads
             )
-            concordance = consensus_concordance(cons, full_reads, partial_reads, threads=threads)
             allele_proj = {}
-        qc_reads = [m.seq for m in _cap(group.members, h.qc_residual_max_reads, rng)]
+        qc_reads = [m.seq for m in _cap(group.members, h.qc_residual_max_reads, a_rng)]
         residual = residual_sites(
             cons,
             qc_reads,
             h.qc_residual_af,
             min_run=h.qc_residual_min_run,
             precomputed=allele_proj,
-            threads=threads,
+            threads=allele_threads,
         )
-        polished[name] = (cons, info, round(concordance, FRACTION_DECIMALS), residual)
-        seqs[name] = cons
+        return name, (cons, info, round(concordance, FRACTION_DECIMALS), residual), allele_proj
+
+    polished: dict[str, tuple[str, dict[str, Any], float, list[dict[str, Any]]]] = {}
+    seqs: dict[str, str] = {}
+    projections: dict[str, dict[str, Columns]] = {}
+    for name, p_rec, allele_proj in map_concurrent(
+        _polish_one, list(zip(names, kept, allele_rngs, strict=True)), threads
+    ):
+        polished[name] = p_rec
+        seqs[name] = p_rec[0]
         projections[name] = allele_proj
     if assay == "amplicon":
         parents: dict[int, list[str]] = {}
         for name, group in zip(names, kept, strict=True):
             parents.setdefault(group.peak_idx, []).append(seqs[name])
         slip_call = verify_slippage_with_parents(
-            model, slippage_spans, parents, h, unit_bp, repeat_dict=rd, backend=backend
+            model,
+            slippage_spans,
+            parents,
+            h,
+            unit_bp,
+            repeat_dict=rd,
+            backend=backend,
+            threads=threads,
         )
         if slip_call.reads:
             claimed = {id(sp) for sp in slip_call.reads}

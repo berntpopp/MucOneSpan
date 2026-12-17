@@ -143,6 +143,7 @@ def _draft_and_polish(
     backend: PoaBackend,
     *,
     seed_offset: int = 0,
+    threads: int = 1,
 ) -> tuple[str, list[SpanRead]]:
     ordered = sorted(reads, key=lambda sp: (sp.name, sp.seq))
     rng = random.Random(settings.seed + seed_offset)
@@ -165,6 +166,7 @@ def _draft_and_polish(
         insertion_majority_frac=settings.polish_insertion_majority_frac,
         hp_min_run=settings.hp_vote_min_run,
         full_strands=[sp.strand for sp in s_arg],
+        threads=threads,
     )
     return cons, s_arg
 
@@ -193,6 +195,8 @@ def _parent_consensuses_for(
     settings: HybridSettings,
     backend: PoaBackend,
     band_half: float | None = None,
+    *,
+    threads: int = 1,
 ) -> list[str]:
     if p_idx not in cached:
         avail = [m for m in parent.members if id(m) not in exclude_ids]
@@ -203,7 +207,9 @@ def _parent_consensuses_for(
         )
         if not core:
             return []
-        cached[p_idx] = [_draft_and_polish(core, settings, backend, seed_offset=100 + p_idx)[0]]
+        cached[p_idx] = [
+            _draft_and_polish(core, settings, backend, seed_offset=100 + p_idx, threads=threads)[0]
+        ]
     return cached[p_idx]
 
 
@@ -249,6 +255,8 @@ def _verify_reads(
     allow_col_snps: bool,
     benign_idx: set[int],
     seed: int,
+    *,
+    threads: int = 1,
 ) -> tuple[str, int | None, ShadowHet, bool]:
     n_u = len(segment_units(parents[0], ctx.repeat_seqs, ctx.unit_bp)) + delta
     pm = build_parent_slippage_model(n_u, parents, delta, ctx.unit_bp, ctx.repeat_seqs)
@@ -279,6 +287,7 @@ def _verify_reads(
         parent_model=pm,
         check_modal_drift=drift,
         seed_offset=seed,
+        threads=threads,
     )
     return v_cons, ex if ok else None, het, drift
 
@@ -290,6 +299,8 @@ def _flag_flank_subclones(
     cached: dict[int, list[str]],
     ctx: _Ctx,
     backend: PoaBackend | None,
+    *,
+    threads: int = 1,
 ) -> None:
     tol_bp, u_bp = SLIPPAGE_OFFSET_TOL_UNITS * ctx.unit_bp, ctx.unit_bp
     avail = [sp for sp in spans if id(sp) not in claimed] if claimed else spans
@@ -304,7 +315,7 @@ def _flag_flank_subclones(
         backend = backend or get_backend(ctx.settings.poa_backend)
         if not (
             parents := _parent_consensuses_for(
-                p_idx, parent, claimed, cached, ctx.settings, backend
+                p_idx, parent, claimed, cached, ctx.settings, backend, threads=threads
             )
         ):
             continue
@@ -342,11 +353,13 @@ def _flag_flank_subclones(
             if len(b_reads) < min_b or (dual and not has_both):
                 continue
             seed = 2000 + p_idx * 10 + abs(delta)
-            b_cons, _ = _draft_and_polish(b_reads, ctx.settings, backend, seed_offset=seed)
+            b_cons, _ = _draft_and_polish(
+                b_reads, ctx.settings, backend, seed_offset=seed, threads=threads
+            )
             if all(abs((len(b_cons) - len(pc)) - delta * u_bp) > u_bp // 2 for pc in parents):
                 continue
             v_cons, _, het, _ = _verify_reads(
-                b_cons, b_reads, parents, delta, ctx, True, benign_idx, seed
+                b_cons, b_reads, parents, delta, ctx, True, benign_idx, seed, threads=threads
             )
             if _flank_band_flagged(v_cons, parents, ctx.repeat_dict, cls_cache, het, benign_idx):
                 model.rejected.append(
@@ -375,6 +388,8 @@ def _run_slippage_verification(
     backend: PoaBackend | None,
     *,
     refresh: bool,
+    run_flank_check: bool = True,
+    threads: int = 1,
 ) -> SlippageCall:
     if not model.peaks:
         return SlippageCall([], 0, [])
@@ -433,22 +448,28 @@ def _run_slippage_verification(
                 continue
             backend = backend or get_backend(settings.poa_backend)
             parents = _parent_consensuses_for(
-                p_idx, parent, claimed | c_ids, cached, settings, backend, b_half
+                p_idx, parent, claimed | c_ids, cached, settings, backend, b_half, threads=threads
             )
             if not parents:
                 continue
             seed = 1000 + p_idx * 10 + abs(delta)
-            sh_c, smp = _draft_and_polish(core, settings, backend, seed_offset=seed)
+            sh_c, smp = _draft_and_polish(
+                core, settings, backend, seed_offset=seed, threads=threads
+            )
             seqs_s = [sp.seq for sp in smp]
-            if (conc := consensus_concordance(sh_c, seqs_s, None)) < c_min:
+            if (conc := consensus_concordance(sh_c, seqs_s, None, threads=threads)) < c_min:
                 continue
             v_cons, ex, het, drift = _verify_reads(
-                sh_c, core, parents, delta, ctx, False, set(), seed
+                sh_c, core, parents, delta, ctx, False, set(), seed, threads=threads
             )
             if (
                 ex is None
                 or het.flagged
-                or (drift and (conc := consensus_concordance(v_cons, seqs_s, None)) < c_min)
+                or (
+                    drift
+                    and (conc := consensus_concordance(v_cons, seqs_s, None, threads=threads))
+                    < c_min
+                )
             ):
                 continue
             entry.update(
@@ -472,7 +493,8 @@ def _run_slippage_verification(
                 ) != len(pk.members):
                     pk.members, pk.support = kept, len(kept)
             model.slippage_products.extend(all_reads)
-    _flag_flank_subclones(model, spans, claimed, cached, ctx, backend)
+    if run_flank_check:
+        _flag_flank_subclones(model, spans, claimed, cached, ctx, backend, threads=threads)
     return SlippageCall(all_reads, len(entries), entries)
 
 
@@ -485,10 +507,21 @@ def recognise_slippage(
     repeat_dict: RepeatDictionary | None = None,
     parent_consensuses: Mapping[int, Sequence[str]] | None = None,
     backend: PoaBackend | None = None,
+    run_flank_check: bool = True,
+    threads: int = 1,
 ) -> SlippageCall:
     """Structurally verify and relabel whole-unit PCR slippage shadow peaks in ``model``."""
     return _run_slippage_verification(
-        model, spans, settings, unit_bp, repeat_dict, parent_consensuses, backend, refresh=False
+        model,
+        spans,
+        settings,
+        unit_bp,
+        repeat_dict,
+        parent_consensuses,
+        backend,
+        refresh=False,
+        run_flank_check=run_flank_check,
+        threads=threads,
     )
 
 
@@ -501,8 +534,19 @@ def verify_slippage_with_parents(
     *,
     repeat_dict: RepeatDictionary | None = None,
     backend: PoaBackend | None = None,
+    run_flank_check: bool = True,
+    threads: int = 1,
 ) -> SlippageCall:
     """Re-run parent-relative slippage verification using post-phase/post-polish parent consensuses."""
     return _run_slippage_verification(
-        model, spans, settings, unit_bp, repeat_dict, parent_consensuses, backend, refresh=True
+        model,
+        spans,
+        settings,
+        unit_bp,
+        repeat_dict,
+        parent_consensuses,
+        backend,
+        refresh=True,
+        run_flank_check=run_flank_check,
+        threads=threads,
     )

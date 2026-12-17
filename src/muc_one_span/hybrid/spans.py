@@ -152,39 +152,46 @@ def _anchor_rc_info(left: str, right: str) -> tuple[str, str, int]:
     return rc_left, rc_right, min_dist
 
 
-def _span_in_anchors(
-    target: str, anchors: Anchors, settings: HybridSettings
+def _motif_span_in(
+    target: str, anchors: Anchors, k: int
 ) -> tuple[tuple[int, int, int, str] | None, bool, bool]:
-    """Return (span_hit, has_left_motif, has_right_motif_after_left) in target."""
-    k = settings.anchor_max_edits
+    """Return (motif_span_hit, has_left_motif, has_right_motif_after_left) without flanks."""
     pos_l = target.find(anchors.left) if anchors.left else -1
     if pos_l != -1:
         left: tuple[int, int, int] | None = (pos_l, pos_l + len(anchors.left), 0)
     else:
         left = infix_hit(anchors.left, target, k)
-    right: tuple[int, int, int] | None = None
-    if left is not None:
-        pos_r = target.find(anchors.right, left[1]) if anchors.right else -1
-        if pos_r != -1:
-            right = (pos_r, pos_r + len(anchors.right), 0)
-        else:
-            tail = infix_hit(anchors.right, target[left[1] :], k)
-            right = None if tail is None else (tail[0] + left[1], tail[1] + left[1], tail[2])
-    if left is not None and right is not None:
-        return (left[0], right[1], left[2] + right[2], "motif"), True, True
-    kf = max(settings.flank_anchor_edit_floor, k // settings.flank_anchor_edit_divisor)
-    lf = infix_hit(anchors.left_flank, target, kf)
-    rf = infix_hit(anchors.right_flank, target[lf[1] :], kf) if lf else None
-    if lf is None or rf is None:
-        return None, left is not None, False
-    return (lf[1], rf[0] + lf[1], lf[2] + rf[2], "flank"), left is not None, False
+    if left is None:
+        return None, False, False
+    pos_r = target.find(anchors.right, left[1]) if anchors.right else -1
+    if pos_r != -1:
+        right: tuple[int, int, int] | None = (pos_r, pos_r + len(anchors.right), 0)
+    else:
+        tail = infix_hit(anchors.right, target[left[1] :], k)
+        right = None if tail is None else (tail[0] + left[1], tail[1] + left[1], tail[2])
+    if right is None:
+        return None, True, False
+    return (left[0], right[1], left[2] + right[2], "motif"), True, True
 
 
-def _span_in(
-    target: str, anchors: Anchors, settings: HybridSettings
-) -> tuple[int, int, int, str] | None:
-    """Return (start, end_excl, edits, basis) of motif1..motif9 in target, or None."""
-    return _span_in_anchors(target, anchors, settings)[0]
+def _flank_span_in(target: str, anchors: Anchors, kf: int) -> tuple[int, int, int, str] | None:
+    """Return (start, end_excl, edits, 'flank') via flank anchors, or None."""
+    pos_lf = target.find(anchors.left_flank) if anchors.left_flank else -1
+    if pos_lf != -1:
+        lf: tuple[int, int, int] | None = (pos_lf, pos_lf + len(anchors.left_flank), 0)
+    else:
+        lf = infix_hit(anchors.left_flank, target, kf)
+    if lf is None:
+        return None
+    pos_rf = target.find(anchors.right_flank, lf[1]) if anchors.right_flank else -1
+    if pos_rf != -1:
+        rf: tuple[int, int, int] | None = (pos_rf, pos_rf + len(anchors.right_flank), 0)
+    else:
+        tail = infix_hit(anchors.right_flank, target[lf[1] :], kf)
+        rf = None if tail is None else (tail[0] + lf[1], tail[1] + lf[1], tail[2])
+    if rf is None:
+        return None
+    return (lf[1], rf[0], lf[2] + rf[2], "flank")
 
 
 def _make_span_read(
@@ -263,6 +270,16 @@ def _categorize_one(
 ) -> tuple[str, SpanRead | ReadRecord]:
     k = settings.anchor_max_edits
     seq = rec.seq.upper()
+    if len(seq) < lo:
+        rev = rc(seq)
+        has_left = _has_motif(seq, anchors.left, k) or _has_motif(rev, anchors.left, k)
+        has_right = _has_motif(seq, anchors.right, k) or _has_motif(rev, anchors.right, k)
+        if has_left and not has_right:
+            return "left_anchored", rec
+        if has_right and not has_left:
+            return "right_anchored", rec
+        return "internal_or_offtarget", rec
+
     pos_l = seq.find(anchors.left) if anchors.left else -1
     pos_r = (
         seq.find(anchors.right, pos_l + len(anchors.left)) if pos_l != -1 and anchors.right else -1
@@ -280,24 +297,36 @@ def _categorize_one(
                 rec, exact_rev, "-", rc(seq), rec.qual[::-1], settings, primer_guard
             )
 
-    fwd_hit, fwd_left, fwd_right = _span_in_anchors(seq, anchors, settings)
+    fwd_hit, fwd_left, fwd_right = _motif_span_in(seq, anchors, k)
     best: tuple[tuple[int, int, int, str], str, str, str] | None = None
     if fwd_hit is not None:
         best = (fwd_hit, "+", seq, rec.qual)
-        f_start, f_end, f_edits, f_basis = fwd_hit
-        if (
-            f_basis == "motif"
-            and lo <= f_end - f_start <= hi
-            and (f_edits == 0 or (rc_far and f_edits < k // 3))
-        ):
+        f_start, f_end, f_edits, _ = fwd_hit
+        if lo <= f_end - f_start <= hi and (f_edits == 0 or rc_far):
             return "spanning", _make_span_read(
                 rec, fwd_hit, "+", seq, rec.qual, settings, primer_guard
             )
 
     rev = rc(seq)
-    rev_hit, rev_left, rev_right = _span_in_anchors(rev, anchors, settings)
+    rev_hit, rev_left, rev_right = _motif_span_in(rev, anchors, k)
     if rev_hit is not None and (best is None or rev_hit[2] < best[0][2]):
         best = (rev_hit, "-", rev, rec.qual[::-1])
+    if best is not None:
+        (start, end, _, _), strand, target, qual = best
+        if lo <= end - start <= hi:
+            return "spanning", _make_span_read(
+                rec, best[0], strand, target, qual, settings, primer_guard
+            )
+
+    kf = max(settings.flank_anchor_edit_floor, k // settings.flank_anchor_edit_divisor)
+    if fwd_hit is None:
+        flank_f = _flank_span_in(seq, anchors, kf)
+        if flank_f is not None and (best is None or flank_f[2] < best[0][2]):
+            best = (flank_f, "+", seq, rec.qual)
+    if rev_hit is None:
+        flank_r = _flank_span_in(rev, anchors, kf)
+        if flank_r is not None and (best is None or flank_r[2] < best[0][2]):
+            best = (flank_r, "-", rev, rec.qual[::-1])
     if best is not None:
         (start, end, _, _), strand, target, qual = best
         if lo <= end - start <= hi:
@@ -448,9 +477,9 @@ class _SpanReservoir:
 
     def finalize(self) -> tuple[list[SpanRead], bool]:
         if self.raw_total <= self.cap:
-            items = self._global.items()
-            items.sort(key=lambda sp: (sp.name, sp.seq, sp.strand))
-            return items, False
+            entries = self._global.entries()
+            entries.sort(key=lambda e: (e.h, e.tie))
+            return [e.item for e in entries], False
         by_bin: dict[int, list[_MaxEntry[SpanRead]]] = {}
         seen_ids: dict[int, set[int]] = {}
         for entry in self._global.entries():
@@ -468,9 +497,9 @@ class _SpanReservoir:
         for pool in by_bin.values():
             pool.sort(key=lambda e: (e.h, e.tie))
         alloc = _allocate_bins(self.bin_counts, by_bin, self.cap)
-        selected = [entry.item for b in sorted(by_bin) for entry in by_bin[b][: alloc[b]]]
-        selected.sort(key=lambda sp: (sp.name, sp.seq, sp.strand))
-        return selected, True
+        selected = [entry for b in sorted(by_bin) for entry in by_bin[b][: alloc[b]]]
+        selected.sort(key=lambda e: (e.h, e.tie))
+        return [e.item for e in selected], True
 
 
 def _iter_batches(reads: Iterable[ReadRecord], size: int) -> Iterator[list[ReadRecord]]:

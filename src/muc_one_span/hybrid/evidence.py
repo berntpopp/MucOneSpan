@@ -36,13 +36,18 @@ from __future__ import annotations
 import math
 import random
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from muc_one_span.config import RepeatDictionary
-from muc_one_span.hybrid.align import Columns, edit_distance, global_columns
-from muc_one_span.hybrid.polish import _runs, polish
+from muc_one_span.hybrid.align import (
+    Columns,
+    collect_run_support_slices,
+    edit_distance,
+    global_columns,
+    iter_projected_reads,
+)
+from muc_one_span.hybrid.polish import _runs, extract_run_obs, polish
 from muc_one_span.hybrid.stutter import (
     MIN_RUN,
     allele_profiles_from_counts,
@@ -54,52 +59,15 @@ from muc_one_span.hybrid.stutter import shift as _shift
 from muc_one_span.hybrid.stutter import smooth as _smooth
 from muc_one_span.settings import HybridSettings
 
+_DEFAULT_GLOBAL_COLUMNS = global_columns
+
 # Display precision of reported fractions (the one hybrid-wide value; engine.py reuses
 # it) and of log-likelihood ratios (output format only: every status is decided on the
 # unrounded values).
 FRACTION_DECIMALS = 3
 LLR_DECIMALS = 1
 _PARALLEL_PROJ_MIN = 32
-_PROJ_CHUNK_SIZE = 256
-
-
-def _iter_projected_reads(
-    cons: str,
-    seqs: Sequence[str],
-    precomputed: Mapping[str, Columns],
-    threads: int,
-) -> Iterator[tuple[int, Columns]]:
-    """Yield ``(index, Columns)`` in order, reusing ``precomputed`` in bounded-RAM chunks."""
-    if not seqs:
-        return
-    n = len(seqs)
-    missing_est = sum(1 for s in seqs if s not in precomputed) if precomputed else n
-    if threads > 1 and missing_est >= _PARALLEL_PROJ_MIN:
-        with ThreadPoolExecutor(max_workers=threads) as pool:
-            for start in range(0, n, _PROJ_CHUNK_SIZE):
-                chunk = seqs[start : start + _PROJ_CHUNK_SIZE]
-                missing = [s for s in dict.fromkeys(chunk) if s not in precomputed]
-                local = (
-                    dict(
-                        zip(
-                            missing,
-                            pool.map(lambda s: global_columns(s, cons), missing),
-                            strict=True,
-                        )
-                    )
-                    if missing
-                    else {}
-                )
-                for offset, s in enumerate(chunk):
-                    yield start + offset, precomputed[s] if s in precomputed else local[s]
-    else:
-        for start in range(0, n, _PROJ_CHUNK_SIZE):
-            chunk = seqs[start : start + _PROJ_CHUNK_SIZE]
-            local = {
-                s: global_columns(s, cons) for s in dict.fromkeys(chunk) if s not in precomputed
-            }
-            for offset, s in enumerate(chunk):
-                yield start + offset, precomputed[s] if s in precomputed else local[s]
+_PROJ_CHUNK_SIZE = 64
 
 
 def residual_sites(
@@ -122,24 +90,40 @@ def residual_sites(
     active_pos = [pos for pos in range(len(cons)) if pos not in in_run]
     if not active_pos:
         return []
+    active_set = set(active_pos)
     counts: list[dict[str | None, int]] = [{} for _ in cons]
-    for _idx, proj in _iter_projected_reads(cons, reads, precomputed or {}, threads):
+    for _idx, proj in iter_projected_reads(
+        cons, reads, precomputed or {}, threads, align_fn=global_columns
+    ):
         pcols = proj.cols
-        for pos in active_pos:
-            c = counts[pos]
-            base = pcols[pos]
-            c[base] = c.get(base, 0) + 1
+        if proj.diffs is not None:
+            for pos in proj.diffs:
+                if pos in active_set and (b := pcols[pos]) != cons[pos]:
+                    c = counts[pos]
+                    c[b] = c.get(b, 0) + 1
+        else:
+            for pos in active_pos:
+                if (b := pcols[pos]) != cons[pos]:
+                    c = counts[pos]
+                    c[b] = c.get(b, 0) + 1
+    tot = len(reads)
     out = []
     for pos in active_pos:
         c = counts[pos]
         if not c:
             continue
-        tot = sum(c.values())
         ref_b = cons[pos]
         for base, n in sorted(c.items(), key=lambda kv: -kv[1]):
-            if base != ref_b and n / tot >= af:
-                af_obs = round(n / tot, FRACTION_DECIMALS)
-                out.append({"pos": pos, "ref": ref_b, "alt": base, "af": af_obs, "n": tot})
+            if n / tot >= af:
+                out.append(
+                    {
+                        "pos": pos,
+                        "ref": ref_b,
+                        "alt": base,
+                        "af": round(n / tot, FRACTION_DECIMALS),
+                        "n": tot,
+                    }
+                )
                 break
     return out
 
@@ -505,71 +489,105 @@ def event_read_support(
     hp_obs: dict[int, list[tuple[str, int]]] = {idx: [] for idx in hp_specs}
     comp_pieces: dict[int, list[tuple[str, str]]] = {idx: [] for idx in comp_specs}
     hp_bases = {run[2] for run in hp_specs.values()}
-    peer_runs: list[tuple[int, int, str, int]] = []
     run_counts: dict[tuple[int, int], defaultdict[str, Counter[int]]] = {}
+    runs_by_class: defaultdict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
+    max_len = settings.hp_max_run_len
     if hp_bases:
         min_len = min(
             MIN_RUN,
             *(max(1, (e - s) - d) for s, e, _b, d in hp_specs.values()),
         )
-        max_len = settings.hp_max_run_len
         for st, e, b in _runs(cons, min_len):
             length = e - st
             if b in hp_bases and length <= max_len:
-                peer_runs.append((st, e, b, length))
                 run_counts[(st, e)] = defaultdict(Counter)
+                runs_by_class[(b, length)].append((st, e))
 
     n_cons = len(cons)
-    hp_fast = [
-        (
-            idx,
-            st,
-            e,
-            cons[st],
-            cons[st - 1] if st > 0 else None,
-            cons[e] if e < n_cons else None,
-        )
-        for idx, (st, e, _b, _d) in hp_specs.items()
-    ]
-    peer_fast = [
-        (
-            st,
-            e,
-            cons[st],
-            cons[st - 1] if st > 0 else None,
-            cons[e] if e < n_cons else None,
-            run_counts[(st, e)],
-        )
-        for st, e, _b, _length in peer_runs
-    ]
-    cap = settings.hp_max_run_len
-    seqs = [seq for seq, _strand in reads]
-    for idx_r, proj in _iter_projected_reads(cons, seqs, precomputed or {}, threads):
-        seq, strand = reads[idx_r]
-        pcols = proj.cols
-        pt2q = proj.t2q
-        for idx, st, e, b, lb, rb in hp_fast:
-            if (lb is not None and pcols[st - 1] != lb) or (rb is not None and pcols[e] != rb):
-                continue
-            left = pt2q[st - 1] + 1 if st > 0 else pt2q[st]
-            right = pt2q[e]
-            obs = right - left if right > left else 0
-            if obs == 0 or (seq[left] == b if obs == 1 else seq.count(b, left, right) == obs):
-                hp_obs[idx].append((strand, obs))
-        for st, e, b, lb, rb, rc_map in peer_fast:
-            if (lb is not None and pcols[st - 1] != lb) or (rb is not None and pcols[e] != rb):
-                continue
-            left = pt2q[st - 1] + 1 if st > 0 else pt2q[st]
-            right = pt2q[e]
-            obs = right - left if right > left else 0
-            if obs == 0 or (seq[left] == b if obs == 1 else seq.count(b, left, right) == obs):
-                rc_map[strand][obs if obs < cap else cap] += 1
-        for idx, (_start, _end, _parent, lo, hi) in comp_specs.items():
-            comp_pieces[idx].append((seq[pt2q[lo] : pt2q[hi]], strand))
+    hp_se = {idx: (st, e) for idx, (st, e, _b, _d) in hp_specs.items()}
+    comp_items = [(idx, lo, hi) for idx, (_st, _en, _p, lo, hi) in comp_specs.items()]
+    loaded_classes: set[tuple[str, int]] | None = None
+    if hp_specs and not comp_items and len(reads) >= 4 * settings.hp_stutter_min_class_reads:
+        needed: set[tuple[str, int]] = set()
+        for r_start, r_end, r_base, d in hp_specs.values():
+            ev_len, no_len = r_end - r_start, (r_end - r_start) - d
+            needed.add((r_base, no_len))
+            if settings.hp_stutter_model != "shift":
+                needed.add((r_base, ev_len))
+                for target in (no_len, ev_len):
+                    found_cls = 0
+                    for m in sorted(
+                        range(MIN_RUN, max_len + 1), key=lambda m: (abs(m - target), m)
+                    ):
+                        n_p = sum(
+                            1
+                            for st, e in runs_by_class.get((r_base, m), ())
+                            if not st <= r_start < e
+                        )
+                        if n_p >= settings.hp_stutter_min_class_runs:
+                            needed.add((r_base, m))
+                            found_cls += 1
+                            if m == target or found_cls == 2:
+                                break
+        loaded_classes = needed
+        peer_set = {(st, e) for cls_k in needed for st, e in runs_by_class.get(cls_k, ())}
+    else:
+        peer_set = set(run_counts)
 
-    runs_by_class: defaultdict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
-    for st, e, b, length in peer_runs:
-        runs_by_class[(b, length)].append((st, e))
+    def _build_run_specs(
+        ses: set[tuple[int, int]],
+    ) -> list[tuple[Any, int, int, str, str | None, str | None]]:
+        return sorted(
+            (
+                (
+                    (st, e),
+                    st,
+                    e,
+                    cons[st],
+                    cons[st - 1] if st > 0 else None,
+                    cons[e] if e < n_cons else None,
+                )
+                for st, e in ses
+            ),
+            key=lambda x: x[1],
+        )
+
+    cap = settings.hp_max_run_len
+    pre = precomputed or {}
+    use_cigar = not comp_items and global_columns is _DEFAULT_GLOBAL_COLUMNS
+
+    def _collect(
+        target_runs: list[tuple[Any, int, int, str, str | None, str | None]],
+        target_peers: set[tuple[int, int]],
+        *,
+        with_hp_comp: bool,
+    ) -> None:
+        slice_results = collect_run_support_slices(
+            cons,
+            reads,
+            target_runs,
+            target_peers,
+            hp_se,
+            comp_items,
+            pre,
+            cap,
+            threads,
+            use_cigar=use_cigar,
+            with_hp_comp=with_hp_comp,
+            align_fn=global_columns,
+            extract_fn=extract_run_obs,
+        )
+        for s_hp, s_peer, s_comp in slice_results:
+            for idx, rows in s_hp.items():
+                hp_obs[idx].extend(rows)
+            for se, sm in s_peer.items():
+                rc_map = run_counts[se]
+                for strand, d in sm.items():
+                    rc_map[strand].update(d)
+            for idx, pieces in s_comp.items():
+                comp_pieces[idx].extend(pieces)
+
+    _collect(_build_run_specs({*hp_se.values(), *peer_set}), peer_set, with_hp_comp=True)
 
     n_reads = len(reads)
     for idx, run in hp_specs.items():
@@ -584,6 +602,14 @@ def event_read_support(
             peers = [
                 (st, e) for st, e in runs_by_class.get((base, length), ()) if not st <= exclude < e
             ]
+            if (
+                loaded_classes is not None
+                and (base, length) not in loaded_classes
+                and len(peers) >= settings.hp_stutter_min_class_runs
+            ):
+                loaded_classes.add((base, length))
+                p_set = set(peers)
+                _collect(_build_run_specs(p_set), p_set, with_hp_comp=False)
             per: dict[str, Counter[int]] = {strand: Counter() for strand in STRANDS}
             for key in peers:
                 for strand, c in run_counts[key].items():
