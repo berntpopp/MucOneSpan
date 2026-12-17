@@ -408,3 +408,62 @@ def test_reservoir_handles_identical_duplicate_reads_and_non_spanning_2000_cap()
     assert len(cats_capped.spanning) == 50
     assert cats_capped.counts()["spanning"] == 300
     assert cats_capped.reservoir_downsampled is True
+
+
+def test_cigar_run_obs_matches_extract_run_obs_across_edge_cases() -> None:
+    from muc_one_span.hybrid.align import cigar_run_obs, global_columns
+    from muc_one_span.hybrid.polish import _runs, extract_run_obs
+
+    cons = "CCCCAAAGGGTTTTACGTCCCCC"
+    n_cons = len(cons)
+    run_fast = [
+        (("run", s), s, e, b, cons[s - 1] if s > 0 else None, cons[e] if e < n_cons else None)
+        for s, e, b in _runs(cons, 3)
+    ]
+    reads = [
+        cons,
+        "",
+        "CC" + cons,  # leading insertion before s=0
+        cons + "CC",  # trailing insertion after e=len(cons)
+        "CCCAAAGGGTTTTACGTCCCC",  # shortened start/end boundary runs
+        "CCCCAAAGGGTTTACGTCCCCCC",  # clean T4->T3 and trailing C5->C6
+        "CCCCAAAGGATTTACGTCCCCCC",  # impure G3->GGA and T4->T3
+        "CCCCAAAGGGGTTTTACGTCCCCC",  # adjacent A3->A3 / G3->G4 boundary
+        "CCCCACGTTTTACGTCCCCC",  # deleted A3 + G3
+        "ACGT",
+    ]
+    for read in reads:
+        proj = global_columns(read, cons)
+        ref_c, ref_i = extract_run_obs(read, proj, run_fast, None, True, True)
+        got_c, got_i = cigar_run_obs(read, cons, run_fast, want_impure=True)
+        assert got_c == ref_c and got_i == ref_i
+        got_c_only, got_i_empty = cigar_run_obs(read, cons, run_fast, want_impure=False)
+        assert got_c_only == ref_c and got_i_empty == {}
+
+    # Single-homopolymer consensus with trailing insertion.
+    mono = "CCCCCCC"
+    mono_runs = [(("run", 0), 0, 7, "C", None, None)]
+    for read in (mono, "CC" + mono + "CC", "CCCCC", "CCCACCC", ""):
+        proj = global_columns(read, mono)
+        ref_c, ref_i = extract_run_obs(read, proj, mono_runs, None, True, True)
+        got_c, got_i = cigar_run_obs(read, mono, mono_runs, want_impure=True)
+        assert got_c == ref_c and got_i == ref_i
+
+
+def test_features_sparse_counts_out_matches_site_counts() -> None:
+    from collections import Counter
+
+    from muc_one_span.hybrid.phase_sites import Site, features, site_counts
+
+    cons = synth.allele(["X"] * 10)
+    spans = categorize_reads(synth.reads(cons, 40, err=0.02, seed=77), ANCH, S).spanning
+    counts: dict[Site, Counter[object]] = {}
+    feats, _meta = features(
+        cons,
+        [sp.seq for sp in spans],
+        S,
+        counts_out=counts,
+        threads=2,
+        span_reads=spans,
+    )
+    assert counts == site_counts(feats)

@@ -14,7 +14,7 @@ from typing import Any, NamedTuple
 from muc_one_span.hybrid import stats as _stats
 from muc_one_span.hybrid.align import Columns
 from muc_one_span.hybrid.known_events import KnownEventSites
-from muc_one_span.hybrid.phase_sites import Site, features, site_counts
+from muc_one_span.hybrid.phase_sites import Site, features
 from muc_one_span.hybrid.run_minor import CLEAN, length_aware_share_bound, run_minor_sites
 from muc_one_span.hybrid.slippage_parent import (
     ParentSlippageModel,
@@ -489,6 +489,7 @@ def shadow_heterogeneity(
     parent_model: ParentSlippageModel | None = None,
     check_modal_drift: bool = False,
     seed_offset: int = 0,
+    threads: int = 1,
 ) -> ShadowHet:
     """Assess single-pass heterogeneity over ``reads`` aligned against ``cons``."""
     if not reads or not cons:
@@ -501,7 +502,17 @@ def shadow_heterogeneity(
     clean: list[dict[Site, int]] = []
     impure: list[dict[Site, int]] = []
     projs: list[Columns] = []
-    feats, meta = features(cons, seqs, settings, clean=clean, impure=impure, projections=projs)
+    counts: dict[Site, Counter[Any]] = {}
+    feats, meta = features(
+        cons,
+        seqs,
+        settings,
+        clean=clean,
+        impure=impure,
+        projections=projs,
+        counts_out=counts,
+        threads=threads,
+    )
     known_ev = known if known is not None else KnownEventSites()
     bounds = unit_bounds(cons, repeat_seqs, unit_bp)
     pm, min_r = parent_model, settings.phase_run_min_len
@@ -515,7 +526,7 @@ def shadow_heterogeneity(
         projs,
         strands,
         feats,
-        site_counts(feats),
+        counts,
         meta,
         clean,
         impure,

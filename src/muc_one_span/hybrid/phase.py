@@ -37,7 +37,6 @@ from muc_one_span.hybrid.phase_sites import (
     run_excess_sites,
     run_observations,
     selected_features,
-    site_counts,
     strand_biased_sites,
     top_site,
 )
@@ -303,12 +302,14 @@ def split_by_linked_sites(
     clean: Clean = []
     impure: Clean = []
     flank_quals: list[dict[Site, int]] = []
+    counts: dict[Site, Counter[Any]] = {}
     feats, meta = features(
         cons,
         [m.seq for m in sample],
         settings,
         clean=clean,
         impure=impure,
+        counts_out=counts,
         threads=threads,
         span_reads=sample,
         flank_anchors=flank_anchors,
@@ -316,7 +317,6 @@ def split_by_linked_sites(
         flank_quals=flank_quals,
     )
     strands = [m.strand for m in sample]
-    counts = site_counts(feats)
     sites = _attach_site_counts(
         candidates(feats, strands, meta, settings, counts=counts, flank_quals=flank_quals),
         feats,
@@ -386,9 +386,16 @@ class _SiteTable:
             return self.clean[:cap], self.strands[:cap], self.impure[:cap]
         ordered = sorted(self.members, key=lambda m: (m.name, m.seq))
         reads = random.Random(settings.seed).sample(ordered, min(cap, len(ordered)))
-        clean, impure = run_observations(
-            self.cons, [m.seq for m in reads], settings, threads=self.threads
-        )
+        cached = {
+            m.seq: (c, i) for m, c, i in zip(self.sample, self.clean, self.impure, strict=True)
+        }
+        missing = list(dict.fromkeys(m.seq for m in reads if m.seq not in cached))
+        if missing:
+            m_clean, m_impure = run_observations(self.cons, missing, settings, threads=self.threads)
+            for seq, c_row, i_row in zip(missing, m_clean, m_impure, strict=True):
+                cached[seq] = (c_row, i_row)
+        clean = [cached[m.seq][0] for m in reads]
+        impure = [cached[m.seq][1] for m in reads]
         return clean, [m.strand for m in reads], impure
 
     def quality(
@@ -499,3 +506,35 @@ def _split(t: _SiteTable, sites: list[dict[str, Any]], settings: HybridSettings)
     if min(len(g) for g in groups) < settings.het_min_group * len(members):
         return PhaseResult([members], "unconfirmed_group_size", linked, candidate=top_site(linked))
     return PhaseResult(groups, "linked_sites", linked, unassigned=unassigned)
+
+
+def site_repeat(kind: str, pos: int, unit_bp: int) -> int:
+    """1-based repeat unit owning ``(kind, pos)`` (3'-boundary insertions belong to the preceding unit)."""
+    idx = pos - 1 if kind == "ins" and pos > 0 else pos
+    return idx // unit_bp + 1
+
+
+def quality_site(site: dict[str, Any], unit_bp: int) -> dict[str, Any]:
+    """Report record of a site dropped as explained by a low-accuracy read subset."""
+    kind, pos = site["site"]
+    return {
+        "repeat": site_repeat(kind, pos, unit_bp),
+        "kind": kind,
+        **{
+            k: site[k]
+            for k in ("major", "minor", "af", "af_high_quality", "quality_p", "af_bound_p")
+        },
+    }
+
+
+def quality_split_detail(sites: list[dict[str, Any]]) -> str:
+    """Selection-detail sentence for a single-event split made after dropping sites."""
+    named = "; ".join(
+        f"repeat {s['repeat']} ({s['kind']} {s['major']!r}>{s['minor']!r}, AF {s['af']}, "
+        f"high-quality AF {s['af_high_quality']})"
+        for s in sites
+    )
+    return (
+        " The equal-length peak was split on its single event after dropping site(s) "
+        f"explained by low-accuracy reads: {named}; a negative call stays blocked."
+    )

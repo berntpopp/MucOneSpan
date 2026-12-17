@@ -601,3 +601,36 @@ def test_engine_post_polish_slippage_passes_both_equal_length_parents_and_resolv
     assert res.block["selection_status"] == "resolved"
     assert res.block["unassigned_spanning_reads"] == 0
     assert res.alleles["allele_1"]["selection_status"] == "resolved"
+
+
+def test_residual_sites_diffs_fast_path_matches_fallback() -> None:
+    from muc_one_span.hybrid.align import Columns
+
+    cons = "ACGTACGTTTGACCATGCA" * 10
+    alt = cons[:50] + "G" + cons[51:]
+    reads = [cons] * 12 + [alt] * 8
+    fast = residual_sites(cons, reads, S.qc_residual_af, min_run=S.qc_residual_min_run)
+    p_cons = global_columns(cons, cons)
+    p_alt = global_columns(alt, cons)
+    manual_pre = {
+        cons: Columns(p_cons.cols, p_cons.ins, p_cons.t2q, p_cons.first, p_cons.last, diffs=None),
+        alt: Columns(p_alt.cols, p_alt.ins, p_alt.t2q, p_alt.first, p_alt.last, diffs=None),
+    }
+    slow = residual_sites(
+        cons, reads, S.qc_residual_af, min_run=S.qc_residual_min_run, precomputed=manual_pre
+    )
+    assert fast == slow == [{"pos": 50, "ref": "C", "alt": "G", "af": 0.4, "n": 20}]
+
+
+def test_event_read_support_shortlisted_peer_classes_match_full_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Force C6/C7 clean obs below min_class_reads=25 by passing reads with mutated C7 boundaries
+    # on a subset so lazy fallback to C5/C4 runs and matches full unshortlisted global_columns.
+    cls = classify_sequence(DUPC_ALLELE, synth.RD)
+    reads = [(DUPC_ALLELE, "+")] * 10 + [(DUPC_ALLELE, "-")] * 10 + [("ACGT", "+")] * 85
+    cfg = replace(S, hp_stutter_min_class_reads=15)
+    got_fast = event_read_support(DUPC_ALLELE, cls, reads, synth.RD, cfg, threads=2)
+    monkeypatch.setattr(evidence, "global_columns", lambda r, c: global_columns(r, c))
+    got_full = event_read_support(DUPC_ALLELE, cls, reads, synth.RD, cfg, threads=1)
+    assert got_fast == got_full
