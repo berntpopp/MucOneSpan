@@ -16,6 +16,7 @@ Coordinates and orientation:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, ClassVar
 
 CANONICAL_UNIT: str = "GCCCACGGTGTCACCTCGGCCCCGGACACCAGGCCGGCCCCGGGCTCCACCGCCCCCCCA"
@@ -345,6 +346,14 @@ def name_variant_call(
     )
 
 
+@lru_cache(maxsize=1)
+def _load_bundled_repeat_dict() -> Any:
+    """Load and cache the bundled repeat dictionary for nomenclature enrichment."""
+    from muc_one_span.config import _bundled_repeats_path, load_repeat_dictionary
+
+    return load_repeat_dictionary(_bundled_repeats_path())
+
+
 def enrich_mutation_record(
     mutation: dict[str, Any],
     repeat_dict: Any | None = None,
@@ -373,10 +382,8 @@ def enrich_mutation_record(
     # 1. Resolve from repeat dictionary definitions if available
     if repeat_dict is None:
         try:
-            from muc_one_span.config import _bundled_repeats_path, load_repeat_dictionary
-
-            repeat_dict = load_repeat_dictionary(_bundled_repeats_path())
-        except Exception:
+            repeat_dict = _load_bundled_repeat_dict()
+        except (FileNotFoundError, OSError, KeyError, ValueError):
             repeat_dict = None
 
     if repeat_dict and hasattr(repeat_dict, "mutations") and mut_name in repeat_dict.mutations:

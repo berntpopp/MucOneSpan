@@ -167,9 +167,10 @@ class TestRunClair3:
 class TestExtractAndRemapReads:
     """Tests for the private _extract_and_remap_reads helper."""
 
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_remaps_to_peak_contig(self, mock_run_tool, tmp_path):
-        """Remapping pipeline is: extract->fastq->faidx (extract contig)->faidx (index)->minimap2->sort->index."""
+    def test_remaps_to_peak_contig(self, mock_run_tool, mock_pipeline, tmp_path):
+        """Remapping streams fastq and minimap2 | samtools sort via run_tool_pipeline."""
         mock_run_tool.return_value = ""
         bam = tmp_path / "mapping.bam"
         bam.touch()
@@ -185,15 +186,16 @@ class TestExtractAndRemapReads:
             threads=2,
         )
 
-        tool_names = [c[0][0][0] for c in mock_run_tool.call_args_list]
-        assert "minimap2" in tool_names
-        sort_calls = [
-            c[0][0] for c in mock_run_tool.call_args_list if c[0][0][:2] == ["samtools", "sort"]
-        ]
-        assert sort_calls
+        pipeline_cmds = [c.args[0] for c in mock_pipeline.call_args_list]
+        assert any(cmds[0][:2] == ["samtools", "fastq"] for cmds in pipeline_cmds)
+        remap_pipe = next(
+            cmds for cmds in pipeline_cmds if len(cmds) == 2 and cmds[0][0] == "minimap2"
+        )
+        assert remap_pipe[1][:2] == ["samtools", "sort"]
 
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_creates_contig_fasta_for_reference(self, mock_run_tool, tmp_path):
+    def test_creates_contig_fasta_for_reference(self, mock_run_tool, mock_pipeline, tmp_path):
         """faidx is called to extract the peak contig as a mini-reference."""
         mock_run_tool.return_value = ">contig_51\nACGT\n"
         bam = tmp_path / "mapping.bam"
@@ -210,8 +212,9 @@ class TestExtractAndRemapReads:
         contig_faidx = [c for c in faidx_calls if "contig_51" in c]
         assert contig_faidx
 
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_preset_passed_to_minimap2(self, mock_run_tool, tmp_path):
+    def test_preset_passed_to_minimap2(self, mock_run_tool, mock_pipeline, tmp_path):
         """When preset='lr:hq' is given, minimap2 is called with -x lr:hq."""
         mock_run_tool.return_value = ""
         bam = tmp_path / "mapping.bam"
@@ -229,15 +232,20 @@ class TestExtractAndRemapReads:
             preset="lr:hq",
         )
 
-        all_calls = [c[0][0] for c in mock_run_tool.call_args_list]
-        minimap2_calls = [cmd for cmd in all_calls if cmd[0] == "minimap2"]
+        minimap2_calls = [
+            cmd
+            for call in mock_pipeline.call_args_list
+            for cmd in call.args[0]
+            if cmd[0] == "minimap2"
+        ]
         assert minimap2_calls, "minimap2 was not called"
         minimap2_cmd = minimap2_calls[0]
         x_idx = minimap2_cmd.index("-x")
         assert minimap2_cmd[x_idx + 1] == "lr:hq"
 
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_preset_defaults_to_map_hifi(self, mock_run_tool, tmp_path):
+    def test_preset_defaults_to_map_hifi(self, mock_run_tool, mock_pipeline, tmp_path):
         """When preset is not given, minimap2 is called with -x map-hifi."""
         mock_run_tool.return_value = ""
         bam = tmp_path / "mapping.bam"
@@ -254,8 +262,12 @@ class TestExtractAndRemapReads:
             threads=2,
         )
 
-        all_calls = [c[0][0] for c in mock_run_tool.call_args_list]
-        minimap2_calls = [cmd for cmd in all_calls if cmd[0] == "minimap2"]
+        minimap2_calls = [
+            cmd
+            for call in mock_pipeline.call_args_list
+            for cmd in call.args[0]
+            if cmd[0] == "minimap2"
+        ]
         assert minimap2_calls, "minimap2 was not called"
         minimap2_cmd = minimap2_calls[0]
         x_idx = minimap2_cmd.index("-x")
@@ -266,14 +278,22 @@ def test_cluster_and_remapped_bams_use_distinct_paths(tmp_path: Path) -> None:
     """The ladder-cluster subset never occupies allele_reads.bam and is removed."""
     out_dir = tmp_path / "out"
 
-    def fake_run_tool(cmd: list[str]) -> str:
-        if cmd[:2] in (["samtools", "view"], ["samtools", "sort"]):
+    def fake_run_tool(cmd: list[str], **_kwargs) -> str:
+        if cmd[:2] == ["samtools", "view"]:
             Path(cmd[cmd.index("-o") + 1]).write_bytes(b"bam")
         if cmd[:2] == ["samtools", "index"]:
             Path(cmd[2] + ".bai").write_bytes(b"bai")
         return ""
 
-    with patch("muc_one_span.calling.run_tool", side_effect=fake_run_tool) as run:
+    def fake_pipeline(cmds: list[list[str]], **_kwargs) -> None:
+        for cmd in cmds:
+            if cmd[:2] == ["samtools", "sort"]:
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"bam")
+
+    with (
+        patch("muc_one_span.calling.run_tool", side_effect=fake_run_tool) as run,
+        patch("muc_one_span.calling.run_tool_pipeline", side_effect=fake_pipeline) as pipe,
+    ):
         result = _extract_and_remap_reads(
             tmp_path / "mapping.bam",
             ["contig_50", "contig_51"],
@@ -283,9 +303,10 @@ def test_cluster_and_remapped_bams_use_distinct_paths(tmp_path: Path) -> None:
             threads=1,
         )
     calls = [c.args[0] for c in run.call_args_list]
+    pipe_cmds = [cmd for c in pipe.call_args_list for cmd in c.args[0]]
     view = next(c for c in calls if c[:2] == ["samtools", "view"])
-    fastq = next(c for c in calls if c[:2] == ["samtools", "fastq"])
-    sort = next(c for c in calls if c[:2] == ["samtools", "sort"])
+    fastq = next(c for c in pipe_cmds if c[:2] == ["samtools", "fastq"])
+    sort = next(c for c in pipe_cmds if c[:2] == ["samtools", "sort"])
     assert view[view.index("-o") + 1] == str(out_dir / "cluster_reads.bam")
     assert fastq[-1] == str(out_dir / "cluster_reads.bam")
     assert sort[sort.index("-o") + 1] == str(out_dir / "allele_reads.bam") == str(result)

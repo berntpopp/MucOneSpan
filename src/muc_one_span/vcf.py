@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from pathlib import Path
+from typing import Any
 
+from muc_one_span.settings import DEFAULT_SETTINGS, CallingSettings
 from muc_one_span.tools import run_tool
+
+logger = logging.getLogger(__name__)
 
 _LOW_SUPPORT_FILTER = "LowSupport"
 _LOW_SUPPORT_HEADER = (
@@ -37,17 +42,35 @@ def _parse_ad(fmt: list[str], sample_fields: list[str]) -> tuple[str, list[int]]
     return "present", depths
 
 
-def _parse_af(fmt: list[str], sample_fields: list[str]) -> list[float]:
-    """Parse finite FORMAT/AF values, ignoring missing '.' entries."""
+def _parse_af(fmt: list[str], sample_fields: list[str]) -> tuple[list[tuple[int, float]], bool]:
+    """Parse finite in-range [0, 1] FORMAT/AF ``(allele_idx, value)`` pairs.
+
+    Preserves 1-based ALT allele indices across missing ``.`` entries, reports
+    whether any ALT allele entry was missing, and rejects non-finite (NaN/inf)
+    or out-of-range (< 0 or > 1) entries.
+    """
     if "AF" not in fmt:
-        return []
+        return [], False
     try:
-        values = [
-            float(value) for value in sample_fields[fmt.index("AF")].split(",") if value != "."
-        ]
-    except (ValueError, IndexError):
-        return []
-    return [value for value in values if math.isfinite(value)]
+        raw = sample_fields[fmt.index("AF")]
+    except IndexError:
+        return [], False
+    if not raw:
+        return [], False
+    pairs: list[tuple[int, float]] = []
+    has_missing = False
+    for allele_idx, token in enumerate(raw.split(","), start=1):
+        if token == ".":
+            has_missing = True
+            continue
+        try:
+            value = float(token)
+        except ValueError:
+            return [], False
+        if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+            return [], False
+        pairs.append((allele_idx, value))
+    return pairs, has_missing
 
 
 def _append_low_support_filter(current: str) -> str:
@@ -58,6 +81,41 @@ def _append_low_support_filter(current: str) -> str:
     if _LOW_SUPPORT_FILTER not in parts:
         parts.append(_LOW_SUPPORT_FILTER)
     return ";".join(parts)
+
+
+def haploid_filter_options(
+    min_qual: float, settings: CallingSettings
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return length-partitioned VCF filter options and their explicit provenance.
+
+    ``calling.haploid_min_qual`` (default 4.0) applies to haploid, length-partitioned
+    calls; ``null`` makes them follow ``run.min_qual``/``--min-qual``. An explicit
+    non-default ``--min-qual`` that is overridden is logged, never silently dropped.
+    """
+    if settings.haploid_min_qual is None:
+        qual, source = float(min_qual), "run.min_qual"
+    else:
+        qual, source = float(settings.haploid_min_qual), "calling.haploid_min_qual"
+        if min_qual != DEFAULT_SETTINGS.run.min_qual:
+            logger.warning(
+                "--min-qual %s is not applied to length-partitioned calls; "
+                "calling.haploid_min_qual=%s is used. Set it to null to follow --min-qual.",
+                min_qual,
+                qual,
+            )
+    options = {
+        "haploid_majority": settings.haploid_majority,
+        "haploid_min_qual": qual,
+        "haploid_alt_fraction": settings.haploid_alt_fraction,
+        "haploid_ref_fraction": settings.haploid_ref_fraction,
+        "haploid_min_informative_ad": settings.haploid_min_informative_ad,
+    }
+    provenance = {
+        "min_qual": qual,
+        "min_qual_source": source,
+        "haploid_majority": settings.haploid_majority,
+    }
+    return options, provenance
 
 
 def filter_vcf(
@@ -180,10 +238,10 @@ def filter_vcf(
                     gt_idx = fmt.index("GT")
                     if gt_idx < len(sample_fields) and "|" not in sample_fields[gt_idx]:
                         ad_status, depths = _parse_ad(fmt, sample_fields)
-                        af_values = (
+                        af_values, _ = (
                             _parse_af(fmt, sample_fields)
                             if ad_status in ("absent", "malformed", "zero")
-                            else []
+                            else ([], False)
                         )
                         low_support = (
                             ad_status == "negative"
@@ -258,20 +316,22 @@ def haploid_genotype(
     ad_status, depths = _parse_ad(fmt, sample_fields)
     if ad_status == "negative":
         return None
-    fractions: list[float] = []
+    has_missing_af = False
+    fractions: list[tuple[int, float]] = []
     if ad_status == "present":
         total_ad = sum(depths)
         if total_ad < min_informative_ad:
             return None
-        fractions = [depth / total_ad for depth in depths[1:]]
+        fractions = [(idx, depth / total_ad) for idx, depth in enumerate(depths[1:], start=1)]
     else:
-        fractions = _parse_af(fmt, sample_fields)
+        fractions, has_missing_af = _parse_af(fmt, sample_fields)
     if not fractions:
         return None
-    best = max(fractions)
+    best_idx, best = max(fractions, key=lambda item: item[1])
     if best >= alt_fraction:
-        index = fractions.index(best) + 1
-        return f"{index}/{index}"
+        return f"{best_idx}/{best_idx}"
+    if has_missing_af:
+        return None
     return "0/0" if best < ref_fraction else None
 
 

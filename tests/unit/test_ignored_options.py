@@ -201,3 +201,21 @@ def test_igv_session_uses_threads_and_is_refused_by_the_ladder(tmp_path: Path) -
     assert record["settings"]["run"]["igv_session"] is True
     ladder, _ = _invoke(tmp_path / "l", "--engine", "ladder", "--igv-session")
     assert ladder.exit_code == 2 and "hybrid engine only" in " ".join(ladder.output.split())
+
+
+def test_hybrid_cram_input_uses_reference_and_does_not_ignore_it(tmp_path: Path) -> None:
+    cram = tmp_path / "reads.cram"
+    cram.write_bytes(b"")
+    ref = tmp_path / "hg38.fa"
+    ref.write_text(">chr1\nACGT\n")
+    out = tmp_path / "out"
+    with patch("muc_one_span.pipeline._run_hybrid") as hybrid:
+        result = CliRunner().invoke(
+            main, ["run", "-i", str(cram), "-o", str(out), "--reference", str(ref)]
+        )
+    assert result.exit_code == 0, result.output
+    assert "ignored by the hybrid engine" not in result.stderr
+    hybrid.assert_called_once()
+    record = json.loads((out / "run_configuration.json").read_text())
+    assert record["ignored_options"] == []
+    assert record["settings"]["run"]["reference"] == str(ref)

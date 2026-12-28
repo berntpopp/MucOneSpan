@@ -36,6 +36,7 @@ def align_assigned_reads(
     threads: int,
     preset: str,
     timeout: float,
+    cram_reference: Path | None = None,
 ) -> Path:
     """Align each allele's assigned reads to its own contig; return the merged BAM.
 
@@ -56,7 +57,13 @@ def align_assigned_reads(
             for allele in read_names:
                 (out_dir / allele).mkdir(parents=True, exist_ok=True)
                 handles[allele] = (out_dir / allele / "reads.fastq").open("w", encoding="utf-8")
-            for rec in read_input(input_path, timeout=_remaining(deadline, "reading input")):
+            read_timeout = _remaining(deadline, "reading input")
+            records = (
+                read_input(input_path, timeout=read_timeout, reference=cram_reference)
+                if cram_reference is not None
+                else read_input(input_path, timeout=read_timeout)
+            )
+            for rec in records:
                 target_alleles = owners.get(rec.name)
                 if target_alleles:
                     record = f"@{rec.name}\n{rec.seq}\n+\n{rec.qual}\n"

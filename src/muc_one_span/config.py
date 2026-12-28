@@ -63,20 +63,23 @@ def apply_mutation(sequence: str, changes: list[dict]) -> str:
     result = list(sequence)
     for change in sorted(changes, key=lambda c: c["start"], reverse=True):
         start = change["start"] - 1  # convert to 0-based
-        if change["type"] == "insert":
+        ctype = change.get("type")
+        if ctype == "insert":
             result[start:start] = list(change["sequence"])
-        elif change["type"] == "delete":
+        elif ctype == "delete":
             end = change["end"]  # 1-based inclusive end == 0-based exclusive end
             del result[start:end]
-        elif change["type"] == "delete_insert":
+        elif ctype == "delete_insert":
             # In MucOneUp/Vrbacka conventions, start and end are 1-based retained boundaries.
             # Bases strictly between start and end are deleted, and sequence is inserted.
             end_idx = change["end"] - 1
             del result[start + 1 : end_idx]
             result[start + 1 : start + 1] = list(change["sequence"])
-        elif change["type"] == "replace":
+        elif ctype == "replace":
             end = change["end"]  # 1-based inclusive end == 0-based exclusive end
             result[start:end] = list(change["sequence"])
+        else:
+            raise ValueError(f"Unknown mutation change type: {ctype!r}")
     return "".join(result)
 
 

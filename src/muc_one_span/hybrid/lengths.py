@@ -201,6 +201,22 @@ def _select(lengths: list[float], settings: HybridSettings, unit_bp: int) -> _Se
         centers = [fallback]
     support = {c: _count_within(lengths, c, window_bp(c, settings, unit_bp)) for c in centers}
     top = max(centers, key=lambda c: support[c])
+    if support[top] < settings.min_peak_reads:
+        rejected_low = [
+            (
+                c,
+                _entry(
+                    c,
+                    support[c],
+                    "noise"
+                    if support[c] <= settings.rejected_peak_noise_reads
+                    else "support_below_threshold",
+                    unit_bp,
+                ),
+            )
+            for c in sorted(centers, key=lambda c: -support[c])
+        ]
+        return _Selection([], support, rejected_low)
     # Below-top smear region: from the shortest observable span to just below the top peak.
     region = (
         min(min(lengths), settings.min_span_units * unit_bp),

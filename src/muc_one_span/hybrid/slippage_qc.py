@@ -376,6 +376,9 @@ def _shifted_band_frameshift_hit(ctx: _BandCtx) -> bool:
         mt, cl, s_set, binom_cutoff=sh_b, expected_lens=ctx.exp, strands=ctx.strands
     )
     for s, rl, ol, rate, bg in cl_ex:
+        # Intentional: -1 bp homopolymer shortening is +2 mod 3 (non-MUC1-fs) and dominates
+        # ONT/shifted-WT stutter; multi-base frameshift deletions (e.g. delGCCCA/del18_31)
+        # are caught by the del_cols column-deletion loop above.
         if ol <= rl or (ol - rl) % 3 == 0 or _near_benign(ctx, s[1]):
             continue
         is_w = ol - rl > win
@@ -456,7 +459,7 @@ def _scan_normal_col_ins(ctx: _BandCtx) -> tuple[int, int, bool]:
                 if base == "-" and (pos - 1) not in gc and (pos + 1) not in gc:
                     if cnt >= req and cnt / tot >= gap_af:
                         col_hits, unp = col_hits + 1, unp + 1
-                elif cnt / tot >= ctx.settings.qc_residual_af or cnt >= req:
+                elif (cnt >= 2 and cnt / tot >= ctx.settings.qc_residual_af) or cnt >= req:
                     col_hits += 1
                     c_idxs = [i for i, rw in enumerate(ctx.feats) if rw.get(("col", pos)) == base]
                     if base == "-" or not _pmatch(ctx, pos, c_idxs):

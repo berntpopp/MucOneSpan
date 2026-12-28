@@ -114,3 +114,88 @@ def test_allele_info_reports_real_hybrid_evidence_alongside_the_dictionary_confi
     )
     assert info["consensus_concordance_fraction"] == 0.6
     assert info["classification_confidence_status"] == "not_applicable_dictionary_fit_heuristic"
+
+
+def test_per_allele_selection_details_attributes_unresolved_site_to_owning_allele() -> None:
+    """A site at repeat 67 on Allele 2 (85u) must not be reported as a caveat on Allele 1 (60u)."""
+    from muc_one_span.hybrid.engine_summary import per_allele_selection_details
+
+    unresolved_rec: dict[str, object] = {
+        "repeat": 67,
+        "kind": "col",
+        "pos": 3990,
+        "basis": "unconfirmed_single_site",
+    }
+    details = per_allele_selection_details(
+        _model(total=200),
+        2,
+        0,
+        0.0,
+        allele_peaks=[("allele_1", 0), ("allele_2", 1)],
+        located_by_peak={
+            1: {
+                "unconfirmed_single_site": [
+                    "unresolved heterozygous site at repeat 67 (col 'A'>'G', AF 0.24)"
+                ]
+            }
+        },
+        unresolved_records=[unresolved_rec],
+        unresolved_peak_idxs=[1],
+    )
+    assert "repeat 67" not in details["allele_1"]
+    assert "Unresolved site(s) on allele_2." in details["allele_1"]
+    assert "repeat 67" in details["allele_2"]
+    assert unresolved_rec["allele"] == "allele_2"
+
+
+def test_per_allele_selection_details_single_peak_not_tagged_and_dropped_peak_preserved() -> None:
+    """Single-peak sites stay untagged (L3); dropped-peak unresolved sites stay visible (L2)."""
+    from muc_one_span.hybrid.engine_summary import (
+        insufficient_peaks_message,
+        per_allele_selection_details,
+    )
+
+    single_rec: dict[str, object] = {
+        "repeat": 20,
+        "kind": "run",
+        "pos": 1192,
+        "basis": "unconfirmed_run_minor",
+    }
+    single_details = per_allele_selection_details(
+        _model(total=200),
+        1,
+        0,
+        0.0,
+        allele_peaks=[("allele_1", 0)],
+        located_by_peak={
+            0: {"unconfirmed_run_minor": ["unresolved heterozygous site at repeat 20 (run 7>8)"]}
+        },
+        unresolved_records=[single_rec],
+        unresolved_peak_idxs=[0],
+    )
+    assert "allele" not in single_rec
+    assert "repeat 20" in single_details["allele_1"]
+
+    dropped_details = per_allele_selection_details(
+        _model(total=200),
+        3,
+        0,
+        0.0,
+        allele_peaks=[("allele_1", 0), ("allele_2", 1)],
+        located_by_peak={
+            2: {
+                "unconfirmed_single_site": [
+                    "unresolved heterozygous site at repeat 90 (col 'A'>'G')"
+                ]
+            }
+        },
+        unresolved_records=[],
+        unresolved_peak_idxs=[],
+    )
+    assert "repeat 90" in dropped_details["allele_1"]
+    assert "repeat 90" in dropped_details["allele_2"]
+
+    msg = insufficient_peaks_message(_model("support_below_threshold", total=5), 5, H)
+    assert "spanning_reads=5" in msg
+    assert f"min_peak_reads={H.min_peak_reads}" in msg
+    assert "support_below_threshold" in msg

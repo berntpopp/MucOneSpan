@@ -423,21 +423,26 @@ def _run_slippage_verification(
             and not smear_guarded(int(e["support"]), top_s, settings)
             and (m := _candidate_parent(float(e["center_bp"]), model.peaks, unit_bp)) is not None
         ]
-        by_pd = {(p, d): e for p, d, e in elig}
+        by_pd: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for p, d, e in elig:
+            by_pd.setdefault((p, d), []).append(e)
         elig.sort(key=lambda item: (item[0], order[item[1]], float(item[2]["center_bp"])))
         for p_idx, delta, entry in elig:
-            parent, core = (
-                model.peaks[p_idx],
-                ctx.core(float(entry["center_bp"]), model.peaks, spans),
-            )
+            parent = model.peaks[p_idx]
+            full_core = ctx.core(float(entry["center_bp"]), model.peaks, spans)
+            core = [sp for sp in full_core if id(sp) not in claimed]
             if (
                 len(core) < SLIPPAGE_MIN_VERIFY_READS
-                or len(core) > _cap_for_delta(delta, settings) * parent.support
+                or len(full_core) > _cap_for_delta(delta, settings) * parent.support
             ):
                 continue
-            m1_miss = by_pd.get((p_idx, -1)) is not None and len(core) > v_m1.get(p_idx, -1)
+            m1_entries = by_pd.get((p_idx, -1), [])
+            m1_miss = bool(m1_entries) and (
+                any(e.get("reason") != SLIPPAGE_REASON for e in m1_entries)
+                or len(full_core) > v_m1.get(p_idx, -1)
+            )
             m1_band = sum(abs(sp.length - (parent.center_bp - unit_bp)) <= b_half for sp in spans)
-            if delta == -2 and (m1_miss or len(core) > m1_band):
+            if delta == -2 and (m1_miss or len(full_core) > m1_band):
                 continue
             c_ids, p_min = {id(sp) for sp in core}, settings.min_peak_reads
             if any(
@@ -480,8 +485,8 @@ def _run_slippage_verification(
                 concordance=round(conc, 4),
             )
             if delta == -1:
-                v_m1[p_idx] = len(core)
-            all_reads.extend(sp for sp in core if id(sp) not in claimed)
+                v_m1[p_idx] = max(v_m1.get(p_idx, 0), len(full_core))
+            all_reads.extend(core)
             claimed.update(c_ids)
             entries.append(dict(entry))
         if all_reads:

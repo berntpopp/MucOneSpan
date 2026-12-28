@@ -545,6 +545,7 @@ def generate_report(
             flanking=igv_flanking,
             window=igv_window,
             contig_names=contig_names or None,
+            preferred_rows=igv_preferred_rows,
         )
         igv_context["preferred_rows"] = list(igv_preferred_rows or [])
         igv_payload_b64 = igv_payload(report_igv)

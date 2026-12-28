@@ -517,23 +517,36 @@ def site_repeat(kind: str, pos: int, unit_bp: int) -> int:
 def quality_site(site: dict[str, Any], unit_bp: int) -> dict[str, Any]:
     """Report record of a site dropped as explained by a low-accuracy read subset."""
     kind, pos = site["site"]
-    return {
-        "repeat": site_repeat(kind, pos, unit_bp),
+    is_flank = kind in FLANK_KINDS
+    record: dict[str, Any] = {
+        "repeat": None if is_flank else site_repeat(kind, pos, unit_bp),
         "kind": kind,
         **{
             k: site[k]
             for k in ("major", "minor", "af", "af_high_quality", "quality_p", "af_bound_p")
         },
     }
+    if is_flank:
+        record["pos"] = pos
+    return record
 
 
 def quality_split_detail(sites: list[dict[str, Any]]) -> str:
     """Selection-detail sentence for a single-event split made after dropping sites."""
-    named = "; ".join(
-        f"repeat {s['repeat']} ({s['kind']} {s['major']!r}>{s['minor']!r}, AF {s['af']}, "
-        f"high-quality AF {s['af_high_quality']})"
-        for s in sites
-    )
+    parts: list[str] = []
+    for s in sites:
+        if s.get("kind") in FLANK_KINDS:
+            pos_txt = f" at offset {s['pos']} bp" if s.get("pos") is not None else ""
+            parts.append(
+                f"{s['kind']}{pos_txt} ({s['major']!r}>{s['minor']!r}, AF {s['af']}, "
+                f"high-quality AF {s['af_high_quality']})"
+            )
+        else:
+            parts.append(
+                f"repeat {s['repeat']} ({s['kind']} {s['major']!r}>{s['minor']!r}, AF {s['af']}, "
+                f"high-quality AF {s['af_high_quality']})"
+            )
+    named = "; ".join(parts)
     return (
         " The equal-length peak was split on its single event after dropping site(s) "
         f"explained by low-accuracy reads: {named}; a negative call stays blocked."

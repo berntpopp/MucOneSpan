@@ -59,6 +59,7 @@ from muc_one_span.hybrid.polish import _runs
 from muc_one_span.hybrid.run_minor import length_aware_share_bound
 from muc_one_span.hybrid.run_strand import (
     ShiftProfile,
+    ShiftProfileTable,
     length_prob,
     share_lower_bound,
     shift_profiles,
@@ -88,9 +89,10 @@ def _run_classifier(
     s: HybridSettings,
 ) -> tuple[ShiftProfile, ShiftProfile]:
     key = site["site"]
+    table = ShiftProfileTable(feats, strands, meta, s)
     return (
-        shift_profiles(feats, strands, meta, key, site["major"], s),
-        shift_profiles(feats, strands, meta, key, site["minor"], s),
+        shift_profiles(feats, strands, meta, key, site["major"], s, table=table),
+        shift_profiles(feats, strands, meta, key, site["minor"], s, table=table),
     )
 
 
@@ -198,7 +200,12 @@ def _share_bounds(
 
 
 def split_single_event(
-    cons: str, members: list[SpanRead], res: PhaseResult, settings: HybridSettings
+    cons: str,
+    members: list[SpanRead],
+    res: PhaseResult,
+    settings: HybridSettings,
+    *,
+    threads: int = 1,
 ) -> PhaseResult | None:
     """Two groups split on the peak's only candidate event, or None to keep it unsplit."""
     mode = settings.phase_single_event_split
@@ -213,7 +220,7 @@ def split_single_event(
     ordered = sorted(members, key=lambda m: (m.name, m.seq))
     site = top_site(res.sites)
     wanted = set(meta) if site["site"][0] == "run" else {site["site"]}
-    feats = selected_features(cons, [m.seq for m in ordered], wanted, settings)
+    feats = selected_features(cons, [m.seq for m in ordered], wanted, settings, threads=threads)
     strands = [m.strand for m in ordered]
     profiles = (
         _run_classifier(feats, strands, modal_meta(site_counts(feats), meta), site, settings)

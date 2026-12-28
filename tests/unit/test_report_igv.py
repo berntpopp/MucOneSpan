@@ -142,6 +142,7 @@ def test_run_igv_report_sidecar(tmp_path: Path):
         f"<script>{IGV_REPORT_LIBRARY_MARKER}</script>"
         "const tableJson = []\n"
         "const sessionDictionary = {}\n"
+        "const preferredRowNames = [];\n"
         "</html>"
     )
 

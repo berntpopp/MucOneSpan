@@ -16,7 +16,7 @@ from muc_one_span.settings import DEFAULT_SETTINGS
     "input_path",
     required=True,
     type=click.Path(),
-    help="Input FASTQ or BAM file.",
+    help="Input FASTQ, BAM, or CRAM file.",
 )
 @click.option(
     "--output-dir",
@@ -30,7 +30,7 @@ from muc_one_span.settings import DEFAULT_SETTINGS
     "-r",
     type=click.Path(),
     default=None,
-    help="Reference FASTA (defaults to bundled ladder).",
+    help="Reference FASTA (defaults to bundled ladder; also used for CRAM decoding in hybrid mode).",
 )
 @click.option(
     "--clair3-model",
@@ -86,7 +86,7 @@ from muc_one_span.settings import DEFAULT_SETTINGS
     "--mapping-timeout",
     type=float,
     default=DEFAULT_SETTINGS.run.mapping_timeout,
-    help="Total mapping timeout in seconds (finite and positive; default 3600).",
+    help="Total mapping/remapping timeout in seconds (finite and positive; default 3600).",
 )
 @click.option(
     "--minimap2-preset",

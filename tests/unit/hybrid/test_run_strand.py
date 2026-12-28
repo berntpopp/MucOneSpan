@@ -114,3 +114,47 @@ def test_loglik_handles_zero_probability_boundaries_without_domain_error() -> No
     assert _loglik([(1.0, 0.0)], 0.0) == -math.inf
     assert _loglik([(0.0, 1.0)], 1.0) == -math.inf
     assert _loglik([(0.0, 0.0)], 0.5) == -math.inf
+
+
+def test_shift_profile_table_matches_direct_shift_profiles_bit_for_bit() -> None:
+    """O(1) LOO ShiftProfileTable produces float-exact profiles and mixture results."""
+    from muc_one_span.hybrid.run_strand import ShiftProfileTable
+
+    mixed_meta = {
+        **{p: ("C", LENGTH if i < 6 else LENGTH + 2) for i, p in enumerate(PEERS)},
+        TARGET: ("C", LENGTH),
+        ("run", 3000): ("G", 5),
+        ("run", 3100): ("G", 7),
+    }
+    feats, strands = _table({"+": HIGH, "-": LOW}, {"+": 2 * PERIOD, "-": PERIOD})
+    for idx, f in enumerate(feats):
+        f[("run", 3000)] = 5 + (1 if idx % 11 == 0 else 0)
+        if idx % 3 != 0:
+            f[("run", 3100)] = 7 - (1 if idx % 7 == 0 else 0)
+        # Drop an occasional peer observation to exercise missing entries.
+        if idx % 13 == 0:
+            f.pop(PEERS[0], None)
+
+    table = ShiftProfileTable(feats, strands, mixed_meta, S)
+    for site in (TARGET, PEERS[0], PEERS[7], ("run", 3000), ("run", 3100)):
+        base_len = mixed_meta[site][1]
+        for query_len in (base_len, base_len + 1, base_len + 2, 9):
+            direct = shift_profiles(feats, strands, mixed_meta, site, query_len, S)
+            fast = shift_profiles(feats, strands, mixed_meta, site, query_len, S, table=table)
+            assert fast == direct
+        assert run_mixture(
+            feats, strands, mixed_meta, site, (base_len, base_len + 1), S, table=table
+        ) == run_mixture(feats, strands, mixed_meta, site, (base_len, base_len + 1), S)
+
+
+@pytest.mark.parametrize("bad_alpha", [0.0, -0.05, 0.5001, 0.95, 1.0, math.nan, math.inf, True])
+def test_share_lower_bound_rejects_alpha_outside_half_interval(bad_alpha: Any) -> None:
+    from muc_one_span.hybrid.run_strand import share_lower_bound_weighted
+
+    obs = [(1.0, 0.0)] * 20 + [(0.0, 1.0)] * 80
+    with pytest.raises(ValueError, match="alpha"):
+        share_lower_bound(obs, bad_alpha)
+    with pytest.raises(ValueError, match="alpha"):
+        share_lower_bound([], bad_alpha)
+    with pytest.raises(ValueError, match="alpha"):
+        share_lower_bound_weighted([((1.0, 0.0), 20), ((0.0, 1.0), 80)], bad_alpha)

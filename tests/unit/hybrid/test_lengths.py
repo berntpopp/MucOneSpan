@@ -265,3 +265,19 @@ def test_bonferroni_n_tests_excludes_smear_guarded_candidates(
     reads = spans(80, 200, 31) + spans(55, 150, 32) + spans(30, 10, 33)
     fit_length_model(reads, S, ANCH)
     assert seen_n_tests == [1]
+
+
+def test_top_peak_below_min_peak_reads_is_rejected() -> None:
+    """Even the top peak must clear min_peak_reads; 1-read noise never forms an allele peak."""
+    seq = synth.allele(["X"] * 30)
+    one = [SpanRead("r0", seq, 20.0, "+", 0, "motif")]
+    model_1 = fit_length_model(one, S, ANCH)
+    assert model_1.peaks == []
+    assert [r["reason"] for r in model_1.rejected] == ["noise"]
+    assert len(model_1.unassigned) == 1
+
+    five = [SpanRead(f"r{i}", seq, 20.0, "+", 0, "motif") for i in range(S.min_peak_reads - 1)]
+    model_5 = fit_length_model(five, S, ANCH)
+    assert model_5.peaks == []
+    assert [r["reason"] for r in model_5.rejected] == ["support_below_threshold"]
+    assert len(model_5.unassigned) == S.min_peak_reads - 1

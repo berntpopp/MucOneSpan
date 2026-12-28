@@ -51,6 +51,13 @@ def _clean_path_for_externals(path_str: str) -> str:
     return os.pathsep.join(cleaned)
 
 
+def _clean_env() -> dict[str, str]:
+    """Return a copy of the environment with virtualenv bin entries removed from PATH."""
+    env = os.environ.copy()
+    env["PATH"] = _clean_path_for_externals(env.get("PATH", ""))
+    return env
+
+
 def run_tool(
     cmd: list[str],
     cwd: str | None = None,
@@ -75,8 +82,7 @@ def run_tool(
         TimeoutError: If execution exceeds timeout seconds.
         RuntimeError: If the command exits with non-zero status.
     """
-    env = os.environ.copy()
-    env["PATH"] = _clean_path_for_externals(env.get("PATH", ""))
+    env = _clean_env()
 
     logger.debug("Running: %s", " ".join(str(c) for c in cmd))
 
@@ -161,8 +167,7 @@ def run_tool_iter(
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
         raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
 
-    env = os.environ.copy()
-    env["PATH"] = _clean_path_for_externals(env.get("PATH", ""))
+    env = _clean_env()
 
     logger.debug("Running (streaming): %s", " ".join(str(c) for c in cmd))
 
@@ -297,7 +302,8 @@ def check_tools(tools: list[str]) -> bool:
     Raises:
         RuntimeError: If any tools are missing, listing them all.
     """
-    missing = [t for t in tools if shutil.which(t) is None]
+    clean_path = _clean_env()["PATH"]
+    missing = [t for t in tools if shutil.which(t, path=clean_path) is None]
     if missing:
         raise RuntimeError(
             f"Required tools not found: {', '.join(missing)}. "
@@ -320,14 +326,14 @@ def get_tool_versions(tools: list[str]) -> dict[str, str]:
         Dictionary mapping tool name to version string, or "not found"
         if the tool is not available.
     """
+    env = _clean_env()
+    clean_path = env["PATH"]
     versions: dict[str, str] = {}
     for tool in tools:
-        if not shutil.which(tool):
+        if not shutil.which(tool, path=clean_path):
             versions[tool] = "not found"
             continue
         try:
-            env = os.environ.copy()
-            env["PATH"] = _clean_path_for_externals(env.get("PATH", ""))
             result = subprocess.run(
                 [tool, "--version"],
                 capture_output=True,
@@ -359,7 +365,6 @@ def run_tool_pipeline(
     """
     from muc_one_span.tool_supervisor import run_supervised_pipeline
 
-    env = os.environ.copy()
-    env["PATH"] = _clean_path_for_externals(env.get("PATH", ""))
+    env = _clean_env()
     logger.debug("Running pipeline: %s", " | ".join(" ".join(cmd) for cmd in commands))
     run_supervised_pipeline(commands, timeout=timeout, env=env, stdout=stdout)

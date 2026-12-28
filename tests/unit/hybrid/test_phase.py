@@ -318,3 +318,36 @@ def test_frustrated_sign_cycle_is_rejected_fail_closed() -> None:
     frustrated = {0: {1: 1, 2: -1}, 1: {0: 1, 2: 1}, 2: {1: 1, 0: -1}, 3: {4: -1}, 4: {3: -1}}
     comps = _components(frustrated)
     assert comps == [{3: 1, 4: -1}]
+
+
+def test_quality_site_and_split_detail_guard_flank_kinds() -> None:
+    from muc_one_span.hybrid.phase import quality_site, quality_split_detail
+
+    flank_raw = {
+        "site": ("flank_left", 37),
+        "major": "G",
+        "minor": "A",
+        "af": 0.25,
+        "af_high_quality": 0.01,
+        "quality_p": 0.001,
+        "af_bound_p": 0.002,
+    }
+    vntr_raw = {
+        "site": ("col", 125),
+        "major": "A",
+        "minor": "C",
+        "af": 0.3,
+        "af_high_quality": 0.02,
+        "quality_p": 0.001,
+        "af_bound_p": 0.002,
+    }
+    flank_rec = quality_site(flank_raw, 60)
+    vntr_rec = quality_site(vntr_raw, 60)
+    assert flank_rec["repeat"] is None
+    assert flank_rec["kind"] == "flank_left" and flank_rec["pos"] == 37
+    assert vntr_rec["repeat"] == 3 and "pos" not in vntr_rec
+
+    detail = quality_split_detail([flank_rec, vntr_rec])
+    assert "flank_left at offset 37 bp ('G'>'A', AF 0.25, high-quality AF 0.01)" in detail
+    assert "repeat 3 (col 'A'>'C', AF 0.3, high-quality AF 0.02)" in detail
+    assert "repeat 1" not in detail and "repeat None" not in detail
