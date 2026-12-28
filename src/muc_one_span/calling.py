@@ -58,6 +58,7 @@ def _haploid_filter(
         "haploid_min_qual": qual,
         "haploid_alt_fraction": settings.haploid_alt_fraction,
         "haploid_ref_fraction": settings.haploid_ref_fraction,
+        "haploid_min_informative_ad": settings.haploid_min_informative_ad,
     }
     provenance = {
         "min_qual": qual,

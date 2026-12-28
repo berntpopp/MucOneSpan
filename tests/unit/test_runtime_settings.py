@@ -415,7 +415,7 @@ def test_ladder_selection_settings_default_to_former_literals() -> None:
         {"valley_min_canonical_repeats": 0},
         {"minority_min_alignment_records": 0},
         {"dominance_close_candidate_repeats": 0},
-        {"dominance_zero_primary_extra_reads": 0},
+        {"dominance_zero_primary_extra_reads": -1},
         {"read_length_split_min_reads": 0},
         {"read_length_split_min_fraction": 0},
         {"read_length_split_min_fraction": 1.01},
@@ -432,6 +432,15 @@ def test_ladder_selection_settings_default_to_former_literals() -> None:
 def test_ladder_selection_settings_reject_invalid_values(values: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="allele_selection"):
         AlleleSelectionSettings(**values)
+
+
+def test_dominance_zero_primary_extra_reads_allows_zero() -> None:
+    assert (
+        AlleleSelectionSettings(
+            dominance_zero_primary_extra_reads=0
+        ).dominance_zero_primary_extra_reads
+        == 0
+    )
 
 
 def test_min_haplotype_reads_is_validated() -> None:

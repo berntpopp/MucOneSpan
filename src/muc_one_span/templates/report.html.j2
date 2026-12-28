@@ -253,6 +253,8 @@
         <td>
           {% if m.get("mutation_type") == "benign_inframe" %}
             <span class="badge badge-success">Benign in-frame</span>
+          {% elif m.get("compound_frameshift_review") %}
+            <span class="badge badge-warning">Compound cis review</span>
           {% elif m.get("reading_frame_shift") == "+2_mod3" or m.get("premature_stop_before_canonical_ptc") %}
             <span class="badge badge-warning">Review</span>
           {% elif (m.get("confidence_tier") == "Tier_A" or m.get("is_known_variant")) and m.get("produces_muc1_fs") is not false %}
@@ -268,10 +270,16 @@
             <span class="badge badge-success">Benign in-frame (0 mod 3)</span>
           {% elif m.get("frameshift") %}
             {% if m.get("produces_muc1_fs") is true %}
-              <span class="badge badge-danger">MUC1-fs (+1 mod 3)</span>
-              {% if m.get("ptc_offset_post_vntr_bp") is not none %}
-                <br><small style="color:var(--fg-muted);">Exon-2 PTC (+{{ m.get("ptc_offset_post_vntr_bp") }} bp)</small>
+              {% if m.get("compound_muc1_fs") %}
+                <span class="badge badge-warning">Compound cis MUC1-fs (+1 mod 3)</span>
+              {% else %}
+                <span class="badge badge-danger">MUC1-fs (+1 mod 3)</span>
               {% endif %}
+              {% if m.get("ptc_offset_post_vntr_bp") is not none %}
+                <br><small style="color:var(--fg-muted);">Exon-2 PTC ({{ "+" if m.get("ptc_offset_post_vntr_bp") >= 0 else "" }}{{ m.get("ptc_offset_post_vntr_bp") }} bp)</small>
+              {% endif %}
+            {% elif m.get("ptc_status") == "unassessable_short_right_flank" %}
+              <span class="badge badge-warning">Unassessable (short right flank)</span>
             {% elif m.get("reading_frame_shift") == "+2_mod3" %}
               <span class="badge badge-warning">Non-MUC1-fs (-1/+2)</span>
             {% elif m.get("premature_stop_before_canonical_ptc") %}
@@ -350,6 +358,18 @@
 <section aria-label="Exploratory MUC1-fs translation metrics">
   <h2>MUC1-fs Translation &amp; Length Metrics <span class="badge badge-info">Exploratory / Research-Use Only</span></h2>
   <p style="color:var(--fg-muted);font-size:0.9rem;">{{ muc1_fs_summary.exploratory_note }}</p>
+  {% if muc1_fs_summary.get("compound_frameshift_review") %}
+  <div class="alert alert-warning" role="note" aria-label="Compound cis frameshift review">
+    <span class="alert-icon" aria-hidden="true">&#x26A0;</span>
+    <div class="alert-content">
+      {% if muc1_fs_summary.get("compound_muc1_fs") %}
+        <strong>Compound cis frameshift review:</strong> Net +1 mod 3 MUC1-fs frame arises from multiple non-+1 mod 3 indels in cis; clinical review required.
+      {% else %}
+        <strong>Compound cis frameshift review:</strong> Multiple frameshift indels detected in cis; clinical review required.
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
   <table>
     <thead>
       <tr>
@@ -364,19 +384,25 @@
     </thead>
     <tbody>
       <tr>
-        <td><code>{{ muc1_fs_summary.reading_frame_shift }}</code></td>
+        <td><code>{{ muc1_fs_summary.reading_frame_shift }}</code>{% if muc1_fs_summary.get("compound_muc1_fs") %} <span class="badge badge-warning">Compound cis</span>{% endif %}</td>
         <td>
           {% if muc1_fs_summary.produces_muc1_fs %}
             <span class="badge badge-danger">Yes</span>
           {% elif muc1_fs_summary.premature_stop_before_canonical_ptc %}
             <span class="badge badge-warning">No (premature stop)</span>
+          {% elif muc1_fs_summary.get("ptc_status") == "unassessable_short_right_flank" and muc1_fs_summary.reading_frame_shift != "in_frame" %}
+            <span class="badge badge-warning">Unassessable (short right flank)</span>
           {% else %}
             <span class="badge badge-success">No</span>
           {% endif %}
         </td>
         <td>
-          {% if muc1_fs_summary.ptc_in_exon2 %}
+          {% if muc1_fs_summary.get("ptc_status") == "unassessable_short_right_flank" %}
+            <span class="badge badge-warning">N/A (short right flank)</span>
+          {% elif muc1_fs_summary.ptc_in_exon2 and muc1_fs_summary.ptc_offset_post_vntr_bp is not none %}
             {{ "+" if muc1_fs_summary.ptc_offset_post_vntr_bp >= 0 else "" }}{{ muc1_fs_summary.ptc_offset_post_vntr_bp }} bp{% if muc1_fs_summary.premature_stop_before_canonical_ptc %} (premature){% endif %}
+          {% elif muc1_fs_summary.ptc_in_exon2 %}
+            N/A
           {% else %}
             None
           {% endif %}
@@ -388,12 +414,6 @@
       </tr>
     </tbody>
   </table>
-  {% if muc1_fs_summary.localization_dispersion_qc %}
-  {% set disp = muc1_fs_summary.localization_dispersion_qc %}
-  <p style="color:var(--fg-muted);font-size:0.85rem;margin-top:0.5rem;">
-    Localization dispersion QC ({{ disp.status }}): median unit {{ disp.median_repeat_index }}, IQR {{ disp.iqr_units }}, MAD {{ disp.mad_units }} (n={{ disp.n_reads }}).
-  </p>
-  {% endif %}
 </section>
 {% endif %}
 

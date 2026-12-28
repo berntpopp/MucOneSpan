@@ -225,11 +225,41 @@ def test_hybrid_phase_tunables_default_unchanged() -> None:
         ("slippage_max_parent_frac_plus1", -0.1),
         ("slippage_verify_max_reads", 0),
         ("slippage_min_concordance", 1.5),
+        ("max_spanning_reads_cap", 0),
+        ("max_spanning_reads_cap", True),
+        ("max_spanning_reads_cap", 10.5),
+        ("flank_slice_bp", -1),
+        ("flank_slice_bp", False),
+        ("amplicon_primer_guard_bp", -1),
+        ("genomic_skew_ratio_threshold", 1.0),
+        ("genomic_skew_ratio_threshold", 0.5),
+        ("genomic_skew_ratio_threshold", True),
+        ("genomic_skew_ratio_threshold", float("nan")),
     ],
 )
 def test_hybrid_rejects_invalid(field: str, value: object) -> None:
     with pytest.raises(ValueError, match=f"hybrid.{field}"):
         HybridSettings(**{field: value})  # type: ignore[arg-type]
+
+
+def test_hybrid_wave2_flank_assay_reservoir_defaults() -> None:
+    h = DEFAULT_SETTINGS.hybrid
+    assert h.max_spanning_reads_cap == 12000
+    assert h.flank_slice_bp == 80
+    assert h.amplicon_primer_guard_bp == 25
+    assert h.genomic_skew_ratio_threshold == 3.0
+    edge = HybridSettings(
+        max_spanning_reads_cap=1,
+        flank_slice_bp=0,
+        amplicon_primer_guard_bp=0,
+        genomic_skew_ratio_threshold=1.1,
+    )
+    assert (edge.max_spanning_reads_cap, edge.flank_slice_bp, edge.amplicon_primer_guard_bp) == (
+        1,
+        0,
+        0,
+    )
+    assert edge.genomic_skew_ratio_threshold == 1.1
 
 
 def test_hybrid_slippage_defaults() -> None:

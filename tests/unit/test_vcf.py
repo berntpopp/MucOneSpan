@@ -382,3 +382,164 @@ def test_haploid_rewrite_does_not_silently_lower_min_qual(tmp_path: Path) -> Non
 def test_haploid_min_qual_applies_without_genotype_rewrite(tmp_path: Path) -> None:
     kwargs = {"min_qual": 5.0, "haploid_majority": False, "haploid_min_qual": 4.0}
     assert _qual_filter(tmp_path, **kwargs) == "QUAL>=4.0"
+
+
+def _haploid_rewrite_lines(
+    tmp_path: Path,
+    records: list[str],
+    *,
+    extra_headers: list[str] = (),
+    **kwargs: Any,
+) -> list[str]:
+    """Run filter_vcf's haploid rewrite and return all rewritten VCF lines."""
+    vcf = tmp_path / "input.vcf.gz"
+    vcf.touch()
+    ref = tmp_path / "ref.fa"
+    ref.touch()
+    out_dir = tmp_path / "out"
+    header = ["##fileformat=VCFv4.2", *extra_headers]
+    header.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE")
+    content = "\n".join([*header, *records]) + "\n"
+    written: list[str] = []
+
+    def side_effect(cmd: list[str]) -> str:
+        if cmd[1] == "norm":
+            (out_dir / "normalized.vcf.gz").write_bytes(b"data")
+        elif cmd[1] == "view" and str(cmd[-1]).endswith("normalized.vcf.gz"):
+            (out_dir / "variants.vcf.gz").write_bytes(b"data")
+        elif cmd[1] == "view" and str(cmd[-1]).endswith("variants.vcf.gz"):
+            return content
+        elif cmd[1] == "view" and str(cmd[-1]).endswith("mod_haploid.vcf"):
+            written.extend(Path(cmd[-1]).read_text().splitlines())
+            (out_dir / "variants.vcf.gz").touch()
+        return ""
+
+    with patch("muc_one_span.vcf.run_tool", side_effect=side_effect):
+        filter_vcf(vcf, ref, out_dir, min_qual=5.0, haploid_majority=True, **kwargs)
+    return written or content.splitlines()
+
+
+def test_haploid_genotype_enforces_min_informative_ad_and_rejects_negative_ad() -> None:
+    from muc_one_span.vcf import haploid_genotype
+
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "1,2", "0.67"]) == "1/1"
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "3,0", "0.0"]) == "0/0"
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "2,1", "0.33"]) is None
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "1,1", "0.5"]) is None
+    assert haploid_genotype(["GT", "AD", "AF"], ["1/1", "0,2", "1.0"]) is None
+    assert (
+        haploid_genotype(["GT", "AD", "AF"], ["0/1", "0,2", "1.0"], min_informative_ad=2) == "1/1"
+    )
+    assert haploid_genotype(["GT", "AD"], ["0/1", "-1,5"]) is None
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "-1,5", "0.8"]) is None
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "5,-1", "0.2"]) is None
+
+
+@pytest.mark.parametrize("bad_ad", [0, -1, True, 1.5])
+def test_haploid_min_informative_ad_rejects_invalid_thresholds(tmp_path: Path, bad_ad: Any) -> None:
+    from muc_one_span.vcf import haploid_genotype
+
+    with pytest.raises(ValueError, match="min_informative_ad"):
+        haploid_genotype(["GT", "AD"], ["0/1", "1,2"], min_informative_ad=bad_ad)
+    with pytest.raises(ValueError, match="haploid_min_informative_ad"):
+        filter_vcf(
+            tmp_path / "in.vcf.gz",
+            tmp_path / "ref.fa",
+            tmp_path / "out",
+            haploid_min_informative_ad=bad_ad,
+        )
+
+
+def test_low_informative_ad_emits_missing_gt_and_low_support_filter(tmp_path: Path) -> None:
+    records = [
+        "contig_1\t10\t.\tC\tG\t15.0\tPASS\t.\tGT:AD:AF\t0/1:1,1:0.5",
+        "contig_1\t20\t.\tA\tAC\t20.0\tPASS\t.\tGT:AD:AF\t1/1:0,2:1.0",
+        "contig_1\t30\t.\tG\tT\t18.0\tPASS\t.\tGT:AD:AF\t0/1:2,0:0.0",
+        "contig_1\t40\t.\tT\tC\t25.0\tPASS\t.\tGT:AD:AF\t0/1:1,2:0.67",
+    ]
+    lines = _haploid_rewrite_lines(tmp_path, records)
+    headers = [line for line in lines if line.startswith("#")]
+    data = [line.split("\t") for line in lines if not line.startswith("#")]
+
+    low_support_headers = [h for h in headers if h.startswith("##FILTER=<ID=LowSupport")]
+    assert len(low_support_headers) == 1
+    assert headers[-1].startswith("#CHROM\t")
+    assert headers.index(low_support_headers[0]) < len(headers) - 1
+
+    assert (data[0][6], data[0][9].split(":")[0]) == ("LowSupport", "./.")
+    assert (data[1][6], data[1][9].split(":")[0]) == ("LowSupport", "./.")
+    assert (data[2][6], data[2][9].split(":")[0]) == ("LowSupport", "./.")
+    assert (data[3][6], data[3][9].split(":")[0]) == ("PASS", "1/1")
+
+
+def test_negative_ad_and_zero_ad_without_af_flag_low_support(tmp_path: Path) -> None:
+    records = [
+        "contig_1\t10\t.\tC\tG\t15.0\tPASS\t.\tGT:AD:AF\t1/1:-1,5:1.0",
+        "contig_1\t20\t.\tA\tG\t15.0\tPASS\t.\tGT:AD\t0/1:0,0",
+    ]
+    lines = _haploid_rewrite_lines(tmp_path, records)
+    data = [line.split("\t") for line in lines if not line.startswith("#")]
+    assert [(fields[6], fields[9].split(":")[0]) for fields in data] == [
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+    ]
+
+
+def test_low_support_header_not_duplicated_and_phased_calls_untouched(tmp_path: Path) -> None:
+    existing_header = '##FILTER=<ID=LowSupport,Description="Already present">'
+    records = [
+        "contig_1\t10\t.\tC\tG\t15.0\tPASS\t.\tGT:AD:AF\t0/1:1,1:0.5",
+        "contig_1\t20\t.\tA\tG\t15.0\tPASS\t.\tGT:AD:AF\t0|1:1,1:0.5",
+        "contig_1\t30\t.\tG\tA\t25.0\tPASS\t.\tGT:AD:AF\t0|1:1,10:0.9",
+    ]
+    lines = _haploid_rewrite_lines(tmp_path, records, extra_headers=[existing_header])
+    headers = [line for line in lines if line.startswith("##FILTER=<ID=LowSupport")]
+    data = [line.split("\t") for line in lines if not line.startswith("#")]
+    assert headers == [existing_header]
+    assert (data[0][6], data[0][9].split(":")[0]) == ("LowSupport", "./.")
+    assert (data[1][6], data[1][9].split(":")[0]) == ("PASS", "0|1")
+    assert (data[2][6], data[2][9].split(":")[0]) == ("PASS", "0|1")
+
+
+def test_configurable_haploid_min_informative_ad_threshold(tmp_path: Path) -> None:
+    records = [
+        "contig_1\t10\t.\tC\tG\t15.0\tPASS\t.\tGT:AD:AF\t0/1:1,3:0.75",
+        "contig_1\t20\t.\tA\tG\t15.0\tPASS\t.\tGT:AD:AF\t0/1:1,4:0.8",
+    ]
+    lines = _haploid_rewrite_lines(tmp_path, records, haploid_min_informative_ad=5)
+    data = [line.split("\t") for line in lines if not line.startswith("#")]
+    assert (data[0][6], data[0][9].split(":")[0]) == ("LowSupport", "./.")
+    assert (data[1][6], data[1][9].split(":")[0]) == ("PASS", "1/1")
+
+
+def test_malformed_ad_falls_back_to_af_and_existing_filter_is_preserved(tmp_path: Path) -> None:
+    from muc_one_span.vcf import haploid_genotype
+
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "5", "0.8"]) == "1/1"
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "bad", "0.1"]) == "0/0"
+    assert haploid_genotype(["GT", "AD", "AF"], ["0/1", "bad", "bad"]) is None
+    assert haploid_genotype(["GT", "AD"], ["0/1"]) is None
+
+    records = ["contig_1\t10\t.\tC\tG\t15.0\tSiteWarn\t.\tGT:AD:AF\t0/1:1,1:0.5"]
+    lines = _haploid_rewrite_lines(tmp_path, records)
+    data = [line.split("\t") for line in lines if not line.startswith("#")]
+    assert (data[0][6], data[0][9].split(":")[0]) == ("SiteWarn;LowSupport", "./.")
+
+
+def test_monoploid_absent_malformed_and_multiallelic_low_support_calls(tmp_path: Path) -> None:
+    records = [
+        "contig_1\t10\t.\tC\tG\t15.0\tPASS\t.\tGT:AD:AF\t1:1,1:0.5",
+        "contig_1\t20\t.\tA\tG\t15.0\tPASS\t.\tGT:DP\t1:10",
+        "contig_1\t30\t.\tG\tT\t15.0\tPASS\t.\tGT:AD:AF\t1/1:.:.",
+        "contig_1\t40\t.\tT\tC\t15.0\tPASS\t.\tGT:AD\t1/1:bad",
+        "contig_1\t50\t.\tC\tG,T\t15.0\tPASS\t.\tGT:AD:AF\t1/2:0,1,1:0.5,0.5",
+    ]
+    lines = _haploid_rewrite_lines(tmp_path, records)
+    data = [line.split("\t") for line in lines if not line.startswith("#")]
+    assert [(fields[6], fields[9].split(":")[0]) for fields in data] == [
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+        ("LowSupport", "./."),
+    ]

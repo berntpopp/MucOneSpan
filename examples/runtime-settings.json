@@ -77,7 +77,8 @@
     "haploid_alt_fraction": 0.5,
     "haploid_ref_fraction": 0.2,
     "stage_discordance_min_af": 0.5,
-    "stage_discordance_min_depth": 10
+    "stage_discordance_min_depth": 10,
+    "haploid_min_informative_ad": 3
   },
   "read_phasing": {
     "internal_downsampling": null,
@@ -207,7 +208,11 @@
     "phase_quality_group_exclusion": false,
     "polish_max_reads": 120,
     "polish_partial_min_units": 1.0,
-    "qc_residual_max_reads": 200
+    "qc_residual_max_reads": 200,
+    "max_spanning_reads_cap": 12000,
+    "flank_slice_bp": 80,
+    "amplicon_primer_guard_bp": 25,
+    "genomic_skew_ratio_threshold": 3.0
   },
   "clinical_decision": {
     "max_ambiguous_bases": 10,

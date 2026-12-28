@@ -169,4 +169,6 @@ def test_read_input_handles_uppercase_gzip_and_bam_extensions(
     with patch("muc_one_span.tools.run_tool_iter", return_value=iter(record.splitlines())) as tool:
         got = list(read_input(bam, timeout=5.0))
     assert got == [ReadRecord("r1", "ACGT", "IIII")]
-    tool.assert_called_once_with(["samtools", "fastq", "-F", "0x900", str(bam)], timeout=5.0)
+    tool.assert_called_once_with(
+        ["samtools", "fastq", "-T", "dx,qs", "-F", "0x900", str(bam)], timeout=5.0
+    )

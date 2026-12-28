@@ -12,11 +12,29 @@ from __future__ import annotations
 import random
 import statistics
 from collections import Counter
-from typing import Any
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
 
-from muc_one_span.hybrid.align import Columns, project
+from muc_one_span.hybrid.align import Columns, global_columns, project
 from muc_one_span.hybrid.poa import PoaBackend
 from muc_one_span.hybrid.spans import SpanRead
+
+_PARALLEL_PROJ_MIN = 32
+_T = TypeVar("_T")
+
+
+def sample_reads(items: Sequence[_T], limit: int, rng: random.Random) -> list[_T]:
+    """Return at most ``limit`` items, prioritizing ``is_duplex=True`` reads deterministically."""
+    if limit <= 0 or not items:
+        return []
+    duplex = [x for x in items if getattr(x, "is_duplex", False)]
+    if not duplex:
+        return rng.sample(items, min(limit, len(items)))
+    if len(duplex) >= limit:
+        return rng.sample(duplex, limit)
+    simplex = [x for x in items if not getattr(x, "is_duplex", False)]
+    return duplex + rng.sample(simplex, min(limit - len(duplex), len(simplex)))
 
 
 def draft_consensus(
@@ -28,26 +46,43 @@ def draft_consensus(
     sample_window_floor_bp: float,
     sample_window_frac: float,
 ) -> str:
-    """POA over a random sample of near-modal members (random, not quality-ranked).
+    """POA over a random sample of near-modal members (duplex reads prioritized).
 
     Members within ``max(sample_window_floor_bp, sample_window_frac * median)`` of the
-    median length are "near"; the sample is drawn from those (falling back to all
-    members when none are near, which cannot happen since the median member always
-    qualifies).
+    median length are "near"; duplex reads (``is_duplex=True``) fill ``n_poa`` before
+    simplex reads are sampled (falling back to all members when none are near, which
+    cannot happen since the median member always qualifies).
     """
     ordered = sorted(members, key=lambda m: (m.name, m.seq))
     median = statistics.median(m.length for m in ordered)
     tol = max(sample_window_floor_bp, sample_window_frac * median)
     near = [m for m in ordered if abs(m.length - median) <= tol] or ordered
-    sample = rng.sample(near, min(n_poa, len(near)))
+    sample = sample_reads(near, n_poa, rng)
     return backend.consensus([m.seq for m in sample])
 
 
-def _projections(cons: str, full: list[str], partial: list[str]) -> list[tuple[str, Columns, bool]]:
+def _project_one(item: tuple[str, str, bool]) -> Columns:
+    read, cons, is_partial = item
+    return project(read, cons, partial=True) if is_partial else global_columns(read, cons)
+
+
+def _projections(
+    cons: str, full: list[str], partial: list[str], *, threads: int = 1
+) -> list[tuple[str, Columns, bool]]:
     """Spanning reads align globally; fragments align as infixes and cover only part."""
-    return [(r, project(r, cons), False) for r in full] + [
-        (r, project(r, cons, partial=True), True) for r in partial
-    ]
+    u_full = list(dict.fromkeys(full))
+    u_part = list(dict.fromkeys(partial))
+    tasks = [(r, cons, False) for r in u_full] + [(r, cons, True) for r in u_part]
+    if threads > 1 and len(tasks) >= _PARALLEL_PROJ_MIN:
+        chunk = max(1, min(16, len(tasks) // (threads * 2) or 1))
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            cols = list(pool.map(_project_one, tasks, chunksize=chunk))
+    else:
+        cols = [_project_one(task) for task in tasks]
+    n_full = len(u_full)
+    full_map = dict(zip(u_full, cols[:n_full], strict=True))
+    part_map = dict(zip(u_part, cols[n_full:], strict=True))
+    return [(r, full_map[r], False) for r in full] + [(r, part_map[r], True) for r in partial]
 
 
 def pileup_polish(
@@ -57,6 +92,7 @@ def pileup_polish(
     *,
     insertion_majority_frac: float,
     _projections_in: list[tuple[str, Columns, bool]] | None = None,
+    threads: int = 1,
 ) -> tuple[str, int]:
     """One majority-vote round; each column/insertion slot is voted only by covering reads.
 
@@ -67,7 +103,9 @@ def pileup_polish(
     col: list[dict[str | None, int]] = [{} for _ in range(n)]
     ins: dict[int, Counter[str]] = {}
     projections = (
-        _projections_in if _projections_in is not None else _projections(cons, full, partial or [])
+        _projections_in
+        if _projections_in is not None
+        else _projections(cons, full, partial or [], threads=threads)
     )
     full_count = 0
     partial_diff = [0] * (n + 2)
@@ -167,12 +205,21 @@ def run_observation(read: str, proj: Columns, cons: str, start: int, end: int) -
     ``G C5 G`` read as ``GCG CCC G``) splits it; neither length is the run's length.
     A run at either end of the consensus has no bounding base on that side.
     """
-    base = cons[start]
-    if not run_bounded(proj, cons, start, end):
+    pcols = proj.cols
+    if start > 0 and pcols[start - 1] != cons[start - 1]:
         return None
-    left = proj.t2q[start - 1] + 1 if start > 0 else proj.t2q[start]
-    segment = read[left : proj.t2q[end]]
-    return len(segment) if segment.strip(base) == "" else None
+    if end < len(cons) and pcols[end] != cons[end]:
+        return None
+    pt2q = proj.t2q
+    left = pt2q[start - 1] + 1 if start > 0 else pt2q[start]
+    right = pt2q[end]
+    if right <= left:
+        return 0
+    obs = right - left
+    base = cons[start]
+    if obs == 1:
+        return 1 if read[left] == base else None
+    return obs if read.count(base, left, right) == obs else None
 
 
 def run_bounded(proj: Columns, cons: str, start: int, end: int) -> bool:
@@ -182,9 +229,57 @@ def run_bounded(proj: Columns, cons: str, start: int, end: int) -> bool:
     read that does not observe the run cleanly (``run_observation``) has another base
     inside it: the look of insG or delinsAT in an X unit's C7 run.
     """
-    if start > 0 and proj.cols[start - 1] != cons[start - 1]:
+    pcols = proj.cols
+    if start > 0 and pcols[start - 1] != cons[start - 1]:
         return False
-    return not (end < len(cons) and proj.cols[end] != cons[end])
+    return not (end < len(cons) and pcols[end] != cons[end])
+
+
+def extract_run_obs(
+    read: str,
+    proj: Columns,
+    run_fast: Sequence[tuple[Any, int, int, str, str | None, str | None]],
+    f: dict[Any, Any] | None,
+    want_clean: bool,
+    want_impure: bool,
+    diffs_out: list[tuple[Any, Any]] | None = None,
+) -> tuple[dict[Any, int], dict[Any, int]]:
+    """Extract clean and bounded-impure homopolymer-run lengths in one projection pass."""
+    pcols, pt2q = proj.cols, proj.t2q
+    c_row: dict[Any, int] = {}
+    i_row: dict[Any, int] = {}
+    for key, s, e, b, lb, rb in run_fast:
+        if (lb is None or pcols[s - 1] == lb) and (rb is None or pcols[e] == rb):
+            left = pt2q[s - 1] + 1 if s > 0 else pt2q[s]
+            right = pt2q[e]
+            obs = right - left if right > left else 0
+            if obs == 0 or (read[left] == b if obs == 1 else read.count(b, left, right) == obs):
+                if want_clean:
+                    c_row[key] = obs
+                if f is not None:
+                    val = (
+                        obs
+                        if (lb is not None and rb is not None)
+                        else read_run_length(read, pt2q, s, e, b)
+                    )
+                    f[key] = val
+                    if diffs_out is not None:
+                        diffs_out.append((key, val))
+                continue
+            if f is not None or want_impure:
+                run_len = read_run_length(read, pt2q, s, e, b)
+                if f is not None:
+                    f[key] = run_len
+                    if diffs_out is not None:
+                        diffs_out.append((key, run_len))
+                if want_impure:
+                    i_row[key] = run_len
+        elif f is not None:
+            run_len = read_run_length(read, pt2q, s, e, b)
+            f[key] = run_len
+            if diffs_out is not None:
+                diffs_out.append((key, run_len))
+    return c_row, i_row
 
 
 def _median_run_length(lengths: list[int], current: int) -> int:
@@ -265,6 +360,7 @@ def homopolymer_vote(
     min_len: int,
     full_strands: list[str] | None = None,
     _projections_in: list[tuple[str, Columns, bool]] | None = None,
+    threads: int = 1,
 ) -> tuple[str, int]:
     """Set each run (>= min_len) to the median run length of the reads covering it.
 
@@ -278,7 +374,9 @@ def homopolymer_vote(
     if not runs or not (full or partial):
         return cons, 0
     projections = (
-        _projections_in if _projections_in is not None else _projections(cons, full, partial or [])
+        _projections_in
+        if _projections_in is not None
+        else _projections(cons, full, partial or [], threads=threads)
     )
     use_strands = full_strands is not None and len(full_strands) == len(full)
     if not use_strands:
@@ -353,6 +451,7 @@ def consensus_concordance(
     partial: list[str] | None,
     *,
     _projections_in: list[tuple[str, Columns, bool]] | None = None,
+    threads: int = 1,
 ) -> float:
     """Mean per-base concordance between the final consensus and its covering reads.
 
@@ -384,7 +483,9 @@ def consensus_concordance(
     match = [0] * n
     cover = [0] * n
     projections = (
-        _projections_in if _projections_in is not None else _projections(cons, full, partial or [])
+        _projections_in
+        if _projections_in is not None
+        else _projections(cons, full, partial or [], threads=threads)
     )
     for _read, proj, _is_partial in projections:
         pcols = proj.cols
@@ -405,26 +506,28 @@ def _polish_core(
     insertion_majority_frac: float,
     hp_min_run: int,
     full_strands: list[str] | None = None,
+    threads: int = 1,
 ) -> tuple[str, dict[str, Any], list[tuple[str, Columns, bool]] | None]:
     partial_list = partial or []
     info: dict[str, Any] = {"rounds": []}
     cached: list[tuple[str, Columns, bool]] | None = None
     for idx in range(rounds):
         if cached is None:
-            cached = _projections(cons, full, partial_list)
+            cached = _projections(cons, full, partial_list, threads=threads)
         cons, changes = pileup_polish(
             cons,
             full,
             partial_list,
             insertion_majority_frac=insertion_majority_frac,
             _projections_in=cached,
+            threads=threads,
         )
         if changes:
             cached = None
         hp = 0
         if hp_vote:
             if cached is None:
-                cached = _projections(cons, full, partial_list)
+                cached = _projections(cons, full, partial_list, threads=threads)
             cons, hp = homopolymer_vote(
                 cons,
                 full,
@@ -432,6 +535,7 @@ def _polish_core(
                 min_len=hp_min_run,
                 full_strands=full_strands,
                 _projections_in=cached,
+                threads=threads,
             )
             if hp:
                 cached = None
@@ -454,6 +558,7 @@ def polish(
     insertion_majority_frac: float,
     hp_min_run: int,
     full_strands: list[str] | None = None,
+    threads: int = 1,
 ) -> tuple[str, dict[str, Any]]:
     """Run ``rounds`` pileup rounds, each followed by an optional homopolymer vote."""
     cons, info, _cached = _polish_core(
@@ -465,8 +570,43 @@ def polish(
         insertion_majority_frac=insertion_majority_frac,
         hp_min_run=hp_min_run,
         full_strands=full_strands,
+        threads=threads,
     )
     return cons, info
+
+
+def polish_with_projections(
+    cons: str,
+    full: list[str],
+    partial: list[str] | None = None,
+    *,
+    rounds: int,
+    hp_vote: bool,
+    insertion_majority_frac: float,
+    hp_min_run: int,
+    full_strands: list[str] | None = None,
+    threads: int = 1,
+) -> tuple[str, dict[str, Any], float, dict[str, Columns]]:
+    """Polish ``cons``, compute concordance, and return global ``Columns`` keyed by read seq."""
+    cons, info, cached = _polish_core(
+        cons,
+        full,
+        partial,
+        rounds=rounds,
+        hp_vote=hp_vote,
+        insertion_majority_frac=insertion_majority_frac,
+        hp_min_run=hp_min_run,
+        full_strands=full_strands,
+        threads=threads,
+    )
+    partial_list = partial or []
+    if cached is None and cons and (full or partial_list):
+        cached = _projections(cons, full, partial_list, threads=threads)
+    concordance = consensus_concordance(
+        cons, full, partial, _projections_in=cached, threads=threads
+    )
+    proj_map = {r: proj for r, proj, is_partial in (cached or ()) if not is_partial}
+    return cons, info, concordance, proj_map
 
 
 def polish_with_concordance(
@@ -479,9 +619,10 @@ def polish_with_concordance(
     insertion_majority_frac: float,
     hp_min_run: int,
     full_strands: list[str] | None = None,
+    threads: int = 1,
 ) -> tuple[str, dict[str, Any], float]:
     """Polish ``cons`` and compute ``consensus_concordance`` reusing converged projections."""
-    cons, info, cached = _polish_core(
+    cons, info, concordance, _proj_map = polish_with_projections(
         cons,
         full,
         partial,
@@ -490,6 +631,6 @@ def polish_with_concordance(
         insertion_majority_frac=insertion_majority_frac,
         hp_min_run=hp_min_run,
         full_strands=full_strands,
+        threads=threads,
     )
-    concordance = consensus_concordance(cons, full, partial, _projections_in=cached)
     return cons, info, concordance

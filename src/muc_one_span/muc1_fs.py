@@ -21,10 +21,33 @@ Note:
 
 from __future__ import annotations
 
-import statistics
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any
+
+from muc_one_span.muc1_fs_summary import (
+    EXPLORATORY_PROGNOSIS_NOTE as EXPLORATORY_PROGNOSIS_NOTE,
+)
+from muc_one_span.muc1_fs_summary import (
+    OUAHMANE_EXPLORATORY_CUTOFF_AA as OUAHMANE_EXPLORATORY_CUTOFF_AA,
+)
+from muc_one_span.muc1_fs_summary import (
+    exploratory_stratum_780 as exploratory_stratum_780,
+)
+from muc_one_span.muc1_fs_summary import (
+    ptc_status_from_flags,
+    reconcile_cis_indels,
+)
+from muc_one_span.muc1_fs_summary import (
+    reading_frame_shift_label as reading_frame_shift_label,
+)
+from muc_one_span.muc1_fs_summary import (
+    summarize_diploid_frameshift as summarize_diploid_frameshift,
+)
+from muc_one_span.muc1_fs_summary import (
+    summarize_summary_muc1_fs as summarize_summary_muc1_fs,
+)
 
 if TYPE_CHECKING:
     from muc_one_span.config import RepeatDictionary
@@ -33,14 +56,10 @@ EXON1_EXON2_5P_AA_SHORT = 34  # NM_001204285.2 / ENST00000620103.4 (58 + 44 = 10
 EXON2_3P_LEN_BP = 324  # right_flank[:324], strictly before Intron 2 GTGAGT
 EXON2_SPLICE_DONOR = "GTGAGT"
 MUC1FS_PTC_OFFSET_BP = 92  # 0-based start of canonical TGA in right_flank
+MUC1FS_MIN_RIGHT_FLANK_BP = MUC1FS_PTC_OFFSET_BP + 3  # 95 bp required to reach canonical TGA
 MUC1FS_TAIL_AA = "SFYSGAQRHLCQGYHNPSQQEHSILNSQPPL"  # 31 aa (junction + right[2:92])
 MUC1FS_TAIL_CORE_AA = "FYSGAQRHLCQGYHNPSQQEHSILNSQPPL"  # 30 aa in right[2:92]
 MUC1FS_MOTIF_16AA = "RCHLGPGHQAGPGLHR"
-OUAHMANE_EXPLORATORY_CUTOFF_AA = 780  # Exploratory cohort median only; never a diagnostic cutoff.
-EXPLORATORY_PROGNOSIS_NOTE = (
-    "Exploratory/research-use MUC1-fs metrics (Ouahmane et al. 2026; "
-    "Vrbacka et al. 2025/2026); not validated for standalone clinical risk stratification."
-)
 
 # Standard genetic code (NCBI Table 1; stop = '_' to match MucOneUp.translate).
 _TCAG = "TCAG"
@@ -64,14 +83,6 @@ def dna_to_protein(dna: str, *, include_stop: bool = False) -> str:
             break
         out.append(aa)
     return "".join(out)
-
-
-def reading_frame_shift_label(net_indel_bp: int) -> str:
-    """Map a signed indel or VNTR length to ``in_frame``, ``+1_mod3``, or ``+2_mod3``."""
-    rem = net_indel_bp % 3
-    if rem == 0:
-        return "in_frame"
-    return "+1_mod3" if rem == 1 else "+2_mod3"
 
 
 def segment_vntr_unit_bounds(vntr_seq: str, repeat_seqs: set[str], unit_len: int = 60) -> list[int]:
@@ -219,19 +230,14 @@ def _resolve_frameshift_origin(
 
     if repeat_lengths is not None and sum(repeat_lengths) == len(vntr):
         total_units = len(repeat_lengths)
-        unit_bounds = [0]
-        acc = 0
-        for ln in repeat_lengths:
-            acc += int(ln)
-            unit_bounds.append(acc)
+        unit_bounds = [0, *accumulate(int(ln) for ln in repeat_lengths)]
         if symbols is not None and len(symbols) != total_units:
             symbols = None
-    elif repeats_dict:
-        repeat_seqs = {s.upper() for s in repeats_dict.values()}
+    else:
+        repeat_seqs = {s.upper() for s in repeats_dict.values()} if repeats_dict else set()
         unit_lens = {len(s) for s in repeat_seqs}
-        if len(unit_lens) == 1:
-            u_len = unit_lens.pop()
-            unit_bounds = segment_vntr_unit_bounds(vntr, repeat_seqs, unit_len=u_len)
+        if repeats_dict and len(unit_lens) == 1:
+            unit_bounds = segment_vntr_unit_bounds(vntr, repeat_seqs, unit_len=unit_lens.pop())
             seq_to_sym = {s.upper(): k for k, s in repeats_dict.items()}
             symbols = [
                 seq_to_sym.get(vntr[unit_bounds[i] : unit_bounds[i + 1]], "")
@@ -240,8 +246,6 @@ def _resolve_frameshift_origin(
             total_units = len(symbols)
         else:
             total_units = round(len(vntr) / 60) if len(vntr) >= 60 else (1 if vntr else 0)
-    else:
-        total_units = round(len(vntr) / 60) if len(vntr) >= 60 else (1 if vntr else 0)
 
     if reading_frame_shift == "in_frame":
         return total_units, None, None
@@ -257,12 +261,13 @@ def _resolve_frameshift_origin(
             fs_unit_len = unit_bounds[fs_rep_idx] - fs_bp_start
             fs_symbol = symbols[fs_rep_idx - 1] if symbols else ""
         else:
+            target_frame = 1 if reading_frame_shift == "+1_mod3" else 2
             cum_frame = 0
             for idx in range(total_units):
                 start_bp = unit_bounds[idx]
                 u_len = unit_bounds[idx + 1] - start_bp
                 next_frame = (cum_frame + u_len) % 3
-                if cum_frame == 0 and next_frame != 0:
+                if cum_frame != target_frame and next_frame == target_frame:
                     fs_rep_idx = idx + 1
                     fs_bp_start = start_bp
                     fs_unit_len = u_len
@@ -271,18 +276,19 @@ def _resolve_frameshift_origin(
 
     fs_start_aa: int | None = None
     if fs_bp_start is not None and fs_unit_len is not None:
-        base_aa = fs_bp_start // 3
+        phase_shift = (3 - (fs_bp_start % 3)) % 3
+        base_aa = (fs_bp_start + phase_shift) // 3
         wt_unit = repeats_dict.get(fs_symbol, "").upper() if (repeats_dict and fs_symbol) else ""
         if not wt_unit and repeats_dict:
             wt_unit = _closest_canonical_repeat(
                 vntr[fs_bp_start : fs_bp_start + fs_unit_len], repeats_dict
             )
         if wt_unit:
-            wt_aa = dna_to_protein(wt_unit, include_stop=True)
-            mut_slice_end = min(len(vntr), fs_bp_start + max(fs_unit_len, len(wt_unit)) + 2)
-            mut_aa = dna_to_protein(vntr[fs_bp_start:mut_slice_end], include_stop=True)
+            wt_aa = dna_to_protein(wt_unit[phase_shift:], include_stop=True)
+            mut_end = min(len(vntr), fs_bp_start + max(fs_unit_len, len(wt_unit)) + 2)
+            mut_aa = dna_to_protein(vntr[fs_bp_start + phase_shift : mut_end], include_stop=True)
             div = 0
-            limit_aa = min(len(wt_aa), len(mut_aa), fs_unit_len // 3)
+            limit_aa = min(len(wt_aa), len(mut_aa), max(0, fs_unit_len - phase_shift) // 3)
             while div < limit_aa and wt_aa[div] == mut_aa[div]:
                 div += 1
             fs_start_aa = base_aa + div
@@ -322,6 +328,12 @@ class Exon2FrameshiftResult:
     total_mutant_protein_aa: int | None
     fs_peptide_tail: str
     muc1_fs_repeat_count: int
+    ptc_status: str = "no_ptc_in_exon2"
+    compound_muc1_fs: bool = False
+    compound_frameshift_review: bool = False
+    cis_indel_count: int = 0
+    cis_net_indel_bp: int = 0
+    cis_frame_concordant: bool = True
     exploratory_research_use_only: bool = True
     exploratory_note: str = EXPLORATORY_PROGNOSIS_NOTE
 
@@ -341,37 +353,46 @@ def analyze_exon2_frameshift(
 ) -> Exon2FrameshiftResult:
     """Analyze spliced Exon-2 translation (``vntr_seq + right_flank[:324]``) from frame 0."""
     vntr = vntr_seq.upper()
-    exon2_right = right_flank.upper()[:EXON2_3P_LEN_BP]
-
-    cds = vntr + exon2_right
-    prot_full = dna_to_protein(cds, include_stop=True)
-    stop_idx = prot_full.find("_")
-    ptc_in_exon2 = stop_idx != -1
-    prot_to_stop = prot_full[:stop_idx] if ptc_in_exon2 else prot_full
-    ptc_offset_post_vntr_bp = (stop_idx * 3) - len(vntr) if ptc_in_exon2 else None
-
+    right = right_flank.upper()
     reading_frame_shift = reading_frame_shift_label(len(vntr))
-    premature_stop_before_canonical_ptc = (
-        ptc_in_exon2
-        and ptc_offset_post_vntr_bp is not None
-        and ptc_offset_post_vntr_bp < MUC1FS_PTC_OFFSET_BP
-    )
-    has_canonical_muc1_fs_tail = (
-        reading_frame_shift == "+1_mod3"
-        and ptc_offset_post_vntr_bp == MUC1FS_PTC_OFFSET_BP
-        and prot_to_stop.endswith(MUC1FS_TAIL_CORE_AA)
-    )
+
+    stop_idx = -1
+    ptc_in_exon2 = False
+    prot_to_stop = ""
+    ptc_offset_post_vntr_bp: int | None = None
+    premature_stop_before_canonical_ptc = False
+    has_canonical_muc1_fs_tail = False
+    ptc_status = "unassessable_short_right_flank"
+    if len(right) >= MUC1FS_MIN_RIGHT_FLANK_BP:
+        prot_full = dna_to_protein(vntr + right[:EXON2_3P_LEN_BP], include_stop=True)
+        stop_idx = prot_full.find("_")
+        ptc_in_exon2 = stop_idx != -1
+        prot_to_stop = prot_full[:stop_idx] if ptc_in_exon2 else prot_full
+        ptc_offset_post_vntr_bp = (stop_idx * 3) - len(vntr) if ptc_in_exon2 else None
+        premature_stop_before_canonical_ptc = (
+            ptc_offset_post_vntr_bp is not None and ptc_offset_post_vntr_bp < MUC1FS_PTC_OFFSET_BP
+        )
+        has_canonical_muc1_fs_tail = (
+            reading_frame_shift == "+1_mod3"
+            and ptc_offset_post_vntr_bp == MUC1FS_PTC_OFFSET_BP
+            and prot_to_stop.endswith(MUC1FS_TAIL_CORE_AA)
+        )
+        ptc_status = ptc_status_from_flags(
+            has_tail=has_canonical_muc1_fs_tail,
+            premature=premature_stop_before_canonical_ptc,
+            ptc_in_exon2=ptc_in_exon2,
+        )
     produces_muc1_fs = has_canonical_muc1_fs_tail
 
     total_vntr_units, fs_rep_idx, fs_start_aa = _resolve_frameshift_origin(
-        vntr=vntr,
-        repeat_symbols=repeat_symbols,
-        repeat_lengths=repeat_lengths,
-        repeats_dict=repeats_dict,
-        mutated_repeat_index=mutated_repeat_index,
-        prot_to_stop=prot_to_stop,
-        produces_muc1_fs=produces_muc1_fs,
-        reading_frame_shift=reading_frame_shift,
+        vntr,
+        repeat_symbols,
+        repeat_lengths,
+        repeats_dict,
+        mutated_repeat_index,
+        prot_to_stop,
+        produces_muc1_fs,
+        reading_frame_shift,
     )
 
     total_vntr_aa = len(vntr) // 3
@@ -380,7 +401,6 @@ def analyze_exon2_frameshift(
         if (fs_rep_idx is not None and reading_frame_shift != "in_frame")
         else 0
     )
-
     if produces_muc1_fs and stop_idx != -1:
         start_aa = fs_start_aa if fs_start_aa is not None else total_vntr_aa
         muc1_fs_vntr_aa = max(0, total_vntr_aa - start_aa)
@@ -414,6 +434,7 @@ def analyze_exon2_frameshift(
         total_mutant_protein_aa=total_mutant_protein_aa,
         fs_peptide_tail=fs_peptide_tail,
         muc1_fs_repeat_count=muc1_fs_repeat_count,
+        ptc_status=ptc_status,
     )
 
 
@@ -422,7 +443,7 @@ def analyze_classified_allele(
     classification: Mapping[str, Any],
     repeat_dict: RepeatDictionary,
 ) -> Exon2FrameshiftResult:
-    """Run Exon-2 MUC1-fs translation on a classified consensus VNTR sequence."""
+    """Run Exon-2 MUC1-fs translation and cis-indel reconciliation on a classified VNTR."""
     repeats = classification.get("repeats") or []
     repeat_lengths: list[int] | None = None
     repeat_symbols: list[str] | None = None
@@ -435,12 +456,14 @@ def analyze_classified_allele(
                 for r in repeats
             ]
 
-    fs_muts = [m for m in classification.get("mutations_detected", []) if m.get("frameshift")]
-    mutated_idx: int | None = None
-    if len(fs_muts) == 1 and isinstance(fs_muts[0].get("repeat_index"), int):
-        mutated_idx = int(fs_muts[0]["repeat_index"])
-
-    return analyze_exon2_frameshift(
+    mutations = [m for m in classification.get("mutations_detected", []) if isinstance(m, Mapping)]
+    fs_muts = [m for m in mutations if m.get("frameshift")]
+    mutated_idx = (
+        int(fs_muts[0]["repeat_index"])
+        if len(fs_muts) == 1 and isinstance(fs_muts[0].get("repeat_index"), int)
+        else None
+    )
+    base = analyze_exon2_frameshift(
         sequence,
         repeat_dict.flanking_right,
         repeat_symbols=repeat_symbols,
@@ -448,186 +471,9 @@ def analyze_classified_allele(
         repeats_dict=repeat_dict.repeats,
         mutated_repeat_index=mutated_idx,
     )
-
-
-def summarize_diploid_frameshift(
-    hap_results: Sequence[Exon2FrameshiftResult],
-    record_ids: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Aggregate per-haplotype Exon-2 MUC1-fs results into a sample-level summary.
-
-    Emits the shared cross-repo exploratory MUC1-fs schema including
-    ``wt_allele_repeats``, ``mut_allele_repeats``, and ``mutant_allele_repeats``.
-    """
-    fs_haps = [h for h in hap_results if h.produces_muc1_fs]
-    shifted_haps = [h for h in hap_results if h.reading_frame_shift != "in_frame"]
-    wt_haps = [h for h in hap_results if h.reading_frame_shift == "in_frame"]
-
-    primary = (fs_haps or shifted_haps or hap_results)[0] if hap_results else None
-    mut_allele_repeats = primary.total_vntr_units if (fs_haps or shifted_haps) and primary else None
-    wt_allele_repeats = wt_haps[0].total_vntr_units if wt_haps else None
-    hap_dicts = [
-        {
-            **res.to_dict(),
-            "haplotype_index": idx + 1,
-            **({"record_id": record_ids[idx]} if record_ids and idx < len(record_ids) else {}),
-        }
-        for idx, res in enumerate(hap_results)
-    ]
-
-    return {
-        "produces_muc1_fs": bool(fs_haps),
-        "reading_frame_shift": primary.reading_frame_shift if primary else "in_frame",
-        "frameshift_repeat_index": primary.frameshift_repeat_index if primary else None,
-        "downstream_frameshifted_repeats": primary.downstream_frameshifted_repeats
-        if primary
-        else 0,
-        "muc1_fs_vntr_aa": primary.muc1_fs_vntr_aa if primary else 0,
-        "muc1_fs_translated_aa": primary.muc1_fs_translated_aa if primary else 0,
-        "post_vntr_fs_tail_aa": primary.post_vntr_fs_tail_aa if primary else 0,
-        "total_vntr_aa": primary.total_vntr_aa if primary else 0,
-        "wt_allele_repeats": wt_allele_repeats,
-        "mut_allele_repeats": mut_allele_repeats,
-        "mutant_allele_repeats": mut_allele_repeats,
-        "ptc_in_exon2": primary.ptc_in_exon2 if primary else False,
-        "ptc_offset_post_vntr_bp": primary.ptc_offset_post_vntr_bp if primary else None,
-        "premature_stop_before_canonical_ptc": bool(
-            primary and primary.premature_stop_before_canonical_ptc
-        ),
-        "exploratory_research_use_only": True,
-        "exploratory_note": EXPLORATORY_PROGNOSIS_NOTE,
-        "haplotypes": hap_dicts,
-    }
-
-
-def summarize_summary_muc1_fs(summary: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Build exploratory sample-level MUC1-fs summary from ``summary["classifications"]``.
-
-    Returns ``None`` when no classified allele carries a ``muc1_fs`` block (legacy inputs).
-    Never computes or injects diagnostic risk cutoffs.
-    """
-    classifications = summary.get("classifications")
-    if not isinstance(classifications, Mapping):
-        return None
-    allele_fs: dict[str, dict[str, Any]] = {
-        key: dict(acls["muc1_fs"])
-        for key in sorted(classifications)
-        if isinstance(acls := classifications[key], Mapping)
-        and isinstance(acls.get("muc1_fs"), Mapping)
-    }
-    if not allele_fs:
-        return None
-
-    entries = list(allele_fs.items())
-    fs_entries = [(k, d) for k, d in entries if d.get("produces_muc1_fs") is True]
-    shifted_entries = [
-        (k, d) for k, d in entries if d.get("reading_frame_shift", "in_frame") != "in_frame"
-    ]
-    wt_entries = [
-        (k, d) for k, d in entries if d.get("reading_frame_shift", "in_frame") == "in_frame"
-    ]
-    if fs_entries:
-        primary_key, primary = fs_entries[0]
-        mut_repeats: int | None = primary.get("total_vntr_units")
-    elif shifted_entries:
-        primary_key, primary = shifted_entries[0]
-        mut_repeats = primary.get("total_vntr_units")
-    else:
-        primary_key, primary = entries[0]
-        mut_repeats = None
-
-    wt_repeats: int | None = wt_entries[0][1].get("total_vntr_units") if wt_entries else None
-    dispersion: dict[str, Any] | None = None
-    primary_cls = classifications.get(primary_key)
-    if isinstance(primary_cls, Mapping):
-        if isinstance(raw_disp := primary_cls.get("localization_dispersion_qc"), Mapping):
-            dispersion = dict(raw_disp)
-        else:
-            for m in primary_cls.get("mutations", []):
-                if isinstance(m, Mapping) and isinstance(
-                    m.get("localization_dispersion_qc"), Mapping
-                ):
-                    dispersion = dict(m["localization_dispersion_qc"])
-                    break
-
-    return {
-        "primary_allele": primary_key,
-        "produces_muc1_fs": bool(fs_entries),
-        "reading_frame_shift": primary.get("reading_frame_shift", "in_frame"),
-        "frameshift_repeat_index": primary.get("frameshift_repeat_index"),
-        "downstream_frameshifted_repeats": primary.get("downstream_frameshifted_repeats", 0),
-        "muc1_fs_vntr_aa": primary.get("muc1_fs_vntr_aa", 0),
-        "muc1_fs_translated_aa": primary.get("muc1_fs_translated_aa", 0),
-        "post_vntr_fs_tail_aa": primary.get("post_vntr_fs_tail_aa", 0),
-        "total_vntr_aa": primary.get("total_vntr_aa", 0),
-        "total_mutant_protein_aa": primary.get("total_mutant_protein_aa"),
-        "wt_allele_repeats": wt_repeats,
-        "mut_allele_repeats": mut_repeats,
-        "mutant_allele_repeats": mut_repeats,
-        "ptc_in_exon2": bool(primary.get("ptc_in_exon2", False)),
-        "ptc_offset_post_vntr_bp": primary.get("ptc_offset_post_vntr_bp"),
-        "premature_stop_before_canonical_ptc": bool(
-            primary.get("premature_stop_before_canonical_ptc", False)
-        ),
-        "has_canonical_muc1_fs_tail": bool(primary.get("has_canonical_muc1_fs_tail", False)),
-        "localization_dispersion_qc": dispersion,
-        "exploratory_research_use_only": True,
-        "exploratory_note": EXPLORATORY_PROGNOSIS_NOTE,
-        "alleles": allele_fs,
-    }
-
-
-def exploratory_stratum_780(
-    muc1_fs_translated_aa: int | None, produces_muc1_fs: bool
-) -> str | None:
-    """Return exploratory Ouahmane et al. (2026) ``<=780aa`` / ``>780aa`` stratum.
-
-    Research-use / benchmark evaluation only; never used as a clinical diagnostic cutoff.
-    """
-    if not produces_muc1_fs or muc1_fs_translated_aa is None:
-        return None
-    return "<=780aa" if muc1_fs_translated_aa <= OUAHMANE_EXPLORATORY_CUTOFF_AA else ">780aa"
-
-
-def localization_dispersion_qc(
-    read_repeat_indices: Sequence[int],
-    consensus_repeat_index: int | None = None,
-    *,
-    max_iqr_units: float = 1.0,
-    max_mad_units: float = 1.0,
-) -> dict[str, Any]:
-    """Summarize per-read repeat-index dispersion around a localized frameshift."""
-    n = len(read_repeat_indices)
-    if n == 0:
-        return {
-            "n_reads": 0,
-            "status": "unavailable",
-            "median_repeat_index": None,
-            "mad_units": None,
-            "iqr_units": None,
-            "exact_consensus_fraction": None,
-            "within_1_unit_fraction": None,
-            "dispersed": False,
-        }
-    ordered = sorted(read_repeat_indices)
-    med = float(statistics.median(ordered))
-    mad = float(statistics.median([abs(x - med) for x in ordered]))
-    if n >= 2:
-        q = statistics.quantiles(ordered, n=4, method="inclusive")
-        iqr = float(q[2] - q[0])
-    else:
-        iqr = 0.0
-    anchor = consensus_repeat_index if consensus_repeat_index is not None else round(med)
-    exact_frac = sum(x == anchor for x in ordered) / n
-    within1_frac = sum(abs(x - anchor) <= 1 for x in ordered) / n
-    dispersed = iqr > max_iqr_units or mad > max_mad_units
-    return {
-        "n_reads": n,
-        "status": "dispersed" if dispersed else "tight",
-        "median_repeat_index": round(med, 2),
-        "mad_units": round(mad, 2),
-        "iqr_units": round(iqr, 2),
-        "exact_consensus_fraction": round(exact_frac, 4),
-        "within_1_unit_fraction": round(within1_frac, 4),
-        "dispersed": dispersed,
-    }
+    cis = reconcile_cis_indels(
+        mutations,
+        reading_frame_shift=base.reading_frame_shift,
+        produces_muc1_fs=base.produces_muc1_fs,
+    )
+    return replace(base, **cis)

@@ -467,7 +467,163 @@ def test_absorbed_minus1u_dupc_subclone_without_rejected_peak_is_flagged() -> No
     )
     call = recognise_slippage(model, all_spans, S, UNIT, repeat_dict=synth.RD)
     assert call.relabeled == 0
-    assert any(
-        r.get("flank_subclone") and r["reason"] == "support_below_threshold" for r in model.rejected
-    )
+    flanks = [r for r in model.rejected if r.get("flank_subclone")]
+    assert len(flanks) == 1
+    assert flanks[0]["reason"] == "support_below_threshold"
+    assert flanks[0]["plus_reads"] > 0 and flanks[0]["minus_reads"] > 0
+    assert flanks[0]["parent_support"] == len(all_spans)
     assert bool(model.gate_relevant_rejections)
+
+
+def _poly_reads(
+    inner: list[str],
+    n: int,
+    seed: int,
+    *,
+    delta: int = -1,
+    skip_idx: int | None = None,
+    shape: str | None = None,
+) -> list[SpanRead]:
+    import random
+
+    from muc_one_span.hybrid.align import rc
+    from muc_one_span.hybrid.spans import ReadRecord
+    from tests.unit.hybrid import test_run_site_safety as rss
+
+    rng = random.Random(seed)
+    out: list[SpanRead] = []
+    choices = [j for j in range(len(inner)) if j != skip_idx]
+    for i in range(n):
+        drop = set(rng.sample(choices, abs(delta)))
+        seq = synth.allele([u for k, u in enumerate(inner) if k not in drop])
+        if shape is None:
+            out.extend(_spans_from_seq(seq, 1, seed * 1000 + i))
+        else:
+            st = "+" if rng.random() < 0.5 else "-"
+            tm = rss._stutter(seq, rng, rss.SHAPES[shape][st])
+            r = synth.reads(tm, 1, err=0.01, seed=rng.randrange(1 << 30), strand_mix=False)[0]
+            rec = ReadRecord(f"r{seed}_{i}", r.seq if st == "+" else rc(r.seq), r.qual)
+            out.extend(categorize_reads([rec], ANCH, S).spanning)
+    return out
+
+
+def test_polyclonal_parent_slippage_resolves_s1_s2_s3_and_c8_parent() -> None:
+    """Polyclonal shadows (normal, ONT C10, 45u/45u equal-len pb/mix, C8 parent) resolve with parent consensuses."""
+    from muc_one_span.hybrid.lengths import LengthModel, LengthPeak
+    from muc_one_span.hybrid.slippage import verify_slippage_with_parents
+
+    in_20 = ["X", "A", "X", "B", "X", "C", "X", "D", "X", "E", "X"]
+    p20 = synth.allele(in_20)
+    m1 = LengthModel(
+        peaks=[LengthPeak(float(len(p20)), 400, _spans_from_seq(p20, 400, seed=301))],
+        rejected=[
+            {
+                "center_bp": float(len(p20) - UNIT),
+                "units": 19,
+                "support": 60,
+                "reason": "support_below_threshold",
+            }
+        ],
+        short_products=[],
+        unassigned=[],
+        total=460,
+    )
+    sh1 = _poly_reads(in_20, 60, 302)
+    assert (
+        verify_slippage_with_parents(
+            m1, m1.peaks[0].members + sh1, {0: [p20]}, S, UNIT, repeat_dict=synth.RD
+        ).relabeled
+        == 1
+    )
+    assert m1.gate_relevant_rejections == []
+
+    # s2-like C10 parent under ONT stutter: averaged consensus recovers C10 template with 0 false positives.
+    in_35 = _rich_inner(26)
+    c10 = apply_mutation(synth.RD.repeats["X"], synth.RD.mutations["insCCC_benign"]["changes"])
+    in_c10 = [*in_35[:11], c10, *in_35[12:]]
+    p_c10 = synth.allele(in_c10)
+    import random
+
+    from muc_one_span.hybrid.align import rc
+    from muc_one_span.hybrid.spans import ReadRecord
+    from tests.unit.hybrid import test_run_site_safety as rss
+
+    rng = random.Random(303)
+    p_c10_reads = []
+    for i in range(500):
+        st = "+" if rng.random() < 0.5 else "-"
+        r = synth.reads(
+            rss._stutter(p_c10, rng, rss.SHAPES["ont_saturating_plus"][st]),
+            1,
+            err=0.01,
+            seed=rng.randrange(1 << 30),
+            strand_mix=False,
+        )[0]
+        p_c10_reads.append(ReadRecord(f"p{i}", r.seq if st == "+" else rc(r.seq), r.qual))
+    p_c10_sp = categorize_reads(p_c10_reads, ANCH, S).spanning
+    sh_c10 = _poly_reads(in_c10, 50, 304, skip_idx=11, shape="ont_saturating_plus")
+    m2 = fit_length_model(p_c10_sp + sh_c10, S, ANCH)
+    assert any(r.get("reason") == "support_below_threshold" for r in m2.rejected)
+    assert (
+        verify_slippage_with_parents(
+            m2, p_c10_sp + sh_c10, {0: [p_c10]}, S, UNIT, repeat_dict=synth.RD
+        ).relabeled
+        == 1
+    )
+    assert m2.gate_relevant_rejections == []
+
+    # C8 (dupC) parent's own polyclonal -1u slippage resolves cleanly.
+    c8 = apply_mutation(synth.RD.repeats["X"], synth.RD.mutations["dupC"]["changes"])
+    in_c8 = [*in_35[:11], c8, *in_35[12:]]
+    p_c8 = synth.allele(in_c8)
+    m_c8 = LengthModel(
+        peaks=[LengthPeak(float(len(p_c8)), 400, _spans_from_seq(p_c8, 400, seed=309))],
+        rejected=[
+            {
+                "center_bp": float(len(p_c8) - UNIT),
+                "units": 34,
+                "support": 60,
+                "reason": "support_below_threshold",
+            }
+        ],
+        short_products=[],
+        unassigned=[],
+        total=460,
+    )
+    sh_c8 = _poly_reads(in_c8, 60, 310, skip_idx=11)
+    assert (
+        verify_slippage_with_parents(
+            m_c8, m_c8.peaks[0].members + sh_c8, {0: [p_c8]}, S, UNIT, repeat_dict=synth.RD
+        ).relabeled
+        == 1
+    )
+    assert m_c8.gate_relevant_rejections == []
+
+    # s3-like 45u/45u equal-length diploid parents: shadow from minor parent pb or mixed pa+pb resolves via verify_slippage_with_parents.
+    in_a = _rich_inner(36)
+    in_b = list(in_a)
+    in_b[10], in_b[20], in_b[25] = "E", "A", "C"
+    pa, pb = synth.allele(in_a), synth.allele(in_b)
+    sh_mix = _poly_reads(in_a, 25, 305) + _poly_reads(in_b, 25, 306)
+    p_reads = _spans_from_seq(pa, 200, seed=307) + _spans_from_seq(pb, 200, seed=308)
+    m3 = LengthModel(
+        peaks=[LengthPeak(float(len(pa)), len(p_reads), list(p_reads))],
+        rejected=[
+            {
+                "center_bp": float(len(pa) - UNIT),
+                "units": 44,
+                "support": 50,
+                "reason": "support_below_threshold",
+            }
+        ],
+        short_products=[],
+        unassigned=[],
+        total=450,
+    )
+    assert (
+        verify_slippage_with_parents(
+            m3, p_reads + sh_mix, {0: [pa, pb]}, S, UNIT, repeat_dict=synth.RD
+        ).relabeled
+        == 1
+    )
+    assert m3.gate_relevant_rejections == []

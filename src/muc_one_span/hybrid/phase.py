@@ -19,12 +19,16 @@ from __future__ import annotations
 import math
 import random
 from collections import Counter, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from muc_one_span.config import RepeatDictionary
+from muc_one_span.hybrid.allele_fields import flank_references
 from muc_one_span.hybrid.known_events import KnownEventSites
 from muc_one_span.hybrid.phase_quality import guarded_but_explained, quality_sites
 from muc_one_span.hybrid.phase_sites import (
+    FLANK_KINDS,
     Meta,
     Site,
     candidates,
@@ -33,16 +37,19 @@ from muc_one_span.hybrid.phase_sites import (
     run_excess_sites,
     run_observations,
     selected_features,
-    site_counts,
     strand_biased_sites,
     top_site,
 )
 from muc_one_span.hybrid.run_minor import Clean, run_minor_sites
 from muc_one_span.hybrid.spans import SpanRead
+from muc_one_span.hybrid.stats import binom_upper_tail
 from muc_one_span.settings import HybridSettings
 
 # Basis of a peak left unsplit with fewer linked events than min_linked_sites.
 UNCONFIRMED_SINGLE_SITE = "unconfirmed_single_site"
+_SINGLE_FLANK_NOISE_RATE = 0.05
+_SINGLE_FLANK_ALPHA = 0.0005
+_SINGLE_FLANK_MIN_STRAND_COV = 2
 
 
 @dataclass
@@ -154,11 +161,15 @@ def _linked(
             if abs(phi) >= settings.link_phi_min:
                 adj[i][j] = adj[j][i] = -1 if phi < 0 else 1
     best: dict[int, int] = {}
-    n_best = 0
+    best_score: tuple[int, int, float, int] = (0, 0, -1.0, 0)
     for comp in _components(adj):
-        n_events = len(events([sites[k] for k in comp], meta))
-        if n_events > n_best:
-            best, n_best = comp, n_events
+        comp_sites = [sites[k] for k in comp]
+        n_events = len(events(comp_sites, meta))
+        has_flank = int(any(s["site"][0] in FLANK_KINDS for s in comp_sites))
+        balance = max(s["af"] * (1 - s["af"]) for s in comp_sites)
+        score = (n_events, has_flank, balance, -min(comp))
+        if score > best_score:
+            best, best_score = comp, score
     if not best:
         return {}
     ref = max(best, key=lambda k: (sites[k]["af"] * (1 - sites[k]["af"]), -k))
@@ -189,6 +200,52 @@ def _vote(
     return _majority(event_votes)
 
 
+def _attach_site_counts(
+    entries: list[dict[str, Any]],
+    obs: Sequence[dict[Site, Any]],
+    strands: list[str],
+    *,
+    impure: Sequence[dict[Site, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Attach exact ``plus_reads``, ``minus_reads``, ``minor_reads``, and ``n`` to entries."""
+    for entry in entries:
+        site = entry["site"]
+        minor = entry["minor"]
+        src = impure if impure is not None and entry.get("observation") == "in_run" else obs
+        plus = sum(
+            1 for row, st in zip(src, strands, strict=True) if st == "+" and row.get(site) == minor
+        )
+        minus = sum(
+            1 for row, st in zip(src, strands, strict=True) if st == "-" and row.get(site) == minor
+        )
+        entry["plus_reads"] = plus
+        entry["minus_reads"] = minus
+        entry["minor_reads"] = sum(1 for row in src if row.get(site) == minor)
+        entry.setdefault("n", sum(1 for row in src if site in row))
+    return entries
+
+
+def _single_flank_split_ok(
+    t: _SiteTable, linked: list[dict[str, Any]], evs: list[list[int]], settings: HybridSettings
+) -> bool:
+    """True when the sole event is a high-confidence, strand-supported flanking SNP."""
+    if len(evs) != 1 or not linked or not all(s["site"][0] in FLANK_KINDS for s in linked):
+        return False
+    top = top_site(linked)
+    site = top["site"]
+    n = int(top.get("n", 0))
+    minor_reads = int(top.get("minor_reads", 0))
+    if n <= 0 or minor_reads < settings.phase_min_minor_reads:
+        return False
+    if binom_upper_tail(minor_reads, n, _SINGLE_FLANK_NOISE_RATE) > _SINGLE_FLANK_ALPHA:
+        return False
+    cov_p = sum(1 for f, st in zip(t.feats, t.strands, strict=True) if st == "+" and site in f)
+    cov_m = sum(1 for f, st in zip(t.feats, t.strands, strict=True) if st == "-" and site in f)
+    if cov_p >= _SINGLE_FLANK_MIN_STRAND_COV and cov_m >= _SINGLE_FLANK_MIN_STRAND_COV:
+        return int(top.get("plus_reads", 0)) >= 1 and int(top.get("minus_reads", 0)) >= 1
+    return True
+
+
 def split_by_linked_sites(
     cons: str,
     members: list[SpanRead],
@@ -199,6 +256,9 @@ def split_by_linked_sites(
     single_event_quality: bool = False,
     insertions: KnownEventSites | None = None,
     single_peak_tiers: bool = True,
+    threads: int = 1,
+    flank_anchors: bool = True,
+    repeat_dict: RepeatDictionary | None = None,
 ) -> PhaseResult:
     """Return one group (no split) unless >= min_linked_sites linked events support two.
 
@@ -226,12 +286,42 @@ def split_by_linked_sites(
         sample = members
     else:
         sample = rng.sample(sorted(members, key=lambda m: (m.name, m.seq)), cap)
+    has_flanks = flank_anchors and any(
+        getattr(m, "left_flank", "") or getattr(m, "right_flank", "") for m in sample
+    )
+    flank_refs: tuple[str, str] | None = None
+    if has_flanks:
+        if repeat_dict is not None:
+            max_l = max((len(getattr(m, "left_flank", "") or "") for m in members), default=0)
+            max_r = max((len(getattr(m, "right_flank", "") or "") for m in members), default=0)
+            ref_l = repeat_dict.flanking_left[-max(80, max_l + 16) :] if max_l else ""
+            ref_r = repeat_dict.flanking_right[: max(80, max_r + 16)] if max_r else ""
+            flank_refs = flank_references(sample, ref_l, ref_r)
+        else:
+            flank_refs = flank_references(sample)
     clean: Clean = []
     impure: Clean = []
-    feats, meta = features(cons, [m.seq for m in sample], settings, clean=clean, impure=impure)
+    flank_quals: list[dict[Site, int]] = []
+    counts: dict[Site, Counter[Any]] = {}
+    feats, meta = features(
+        cons,
+        [m.seq for m in sample],
+        settings,
+        clean=clean,
+        impure=impure,
+        counts_out=counts,
+        threads=threads,
+        span_reads=sample,
+        flank_anchors=flank_anchors,
+        flank_refs=flank_refs,
+        flank_quals=flank_quals,
+    )
     strands = [m.strand for m in sample]
-    counts = site_counts(feats)
-    sites = candidates(feats, strands, meta, settings, counts=counts)
+    sites = _attach_site_counts(
+        candidates(feats, strands, meta, settings, counts=counts, flank_quals=flank_quals),
+        feats,
+        strands,
+    )
     known = insertions or KnownEventSites()
     table = _SiteTable(
         cons,
@@ -245,6 +335,9 @@ def split_by_linked_sites(
         impure,
         counts,
         single_peak_tiers,
+        threads=threads,
+        flank_anchors=flank_anchors,
+        flank_refs=flank_refs,
     )
     result = _split(table, sites, settings)
     if single_event_quality and result.basis == UNCONFIRMED_SINGLE_SITE:
@@ -276,6 +369,9 @@ class _SiteTable:
     impure: Clean
     counts: dict[Site, Counter[Any]]
     single_peak_tiers: bool = True
+    threads: int = 1
+    flank_anchors: bool = True
+    flank_refs: tuple[str, str] | None = None
 
     def tier_reads(self, settings: HybridSettings) -> tuple[Clean, list[str], Clean]:
         """(clean run observations, strands, impure run observations) for the tier.
@@ -290,7 +386,16 @@ class _SiteTable:
             return self.clean[:cap], self.strands[:cap], self.impure[:cap]
         ordered = sorted(self.members, key=lambda m: (m.name, m.seq))
         reads = random.Random(settings.seed).sample(ordered, min(cap, len(ordered)))
-        clean, impure = run_observations(self.cons, [m.seq for m in reads], settings)
+        cached = {
+            m.seq: (c, i) for m, c, i in zip(self.sample, self.clean, self.impure, strict=True)
+        }
+        missing = list(dict.fromkeys(m.seq for m in reads if m.seq not in cached))
+        if missing:
+            m_clean, m_impure = run_observations(self.cons, missing, settings, threads=self.threads)
+            for seq, c_row, i_row in zip(missing, m_clean, m_impure, strict=True):
+                cached[seq] = (c_row, i_row)
+        clean = [cached[m.seq][0] for m in reads]
+        impure = [cached[m.seq][1] for m in reads]
         return clean, [m.strand for m in reads], impure
 
     def quality(
@@ -340,7 +445,8 @@ def _single_event_alternative(
 def _tier(t: _SiteTable, settings: HybridSettings) -> list[dict[str, Any]]:
     """The run-minority tier's sites (``run_minor.run_minor_sites``) of an unsplit peak."""
     clean, strands, impure = t.tier_reads(settings)
-    return run_minor_sites(clean, strands, t.meta, settings, t.insertions, impure=impure)
+    sites = run_minor_sites(clean, strands, t.meta, settings, t.insertions, impure=impure)
+    return _attach_site_counts(sites, clean, strands, impure=impure)
 
 
 def _split(t: _SiteTable, sites: list[dict[str, Any]], settings: HybridSettings) -> PhaseResult:
@@ -351,12 +457,18 @@ def _split(t: _SiteTable, sites: list[dict[str, Any]], settings: HybridSettings)
             [members],
             "none",
             run_excess=(
-                run_excess_sites(feats, meta, settings, counts=t.counts)
+                _attach_site_counts(
+                    run_excess_sites(feats, meta, settings, counts=t.counts), feats, t.strands
+                )
                 if t.single_peak_tiers
                 else []
             ),
             strand_biased=(
-                strand_biased_sites(feats, t.strands, meta, settings, counts=t.counts)
+                _attach_site_counts(
+                    strand_biased_sites(feats, t.strands, meta, settings, counts=t.counts),
+                    feats,
+                    t.strands,
+                )
                 if t.single_peak_tiers
                 else []
             ),
@@ -366,14 +478,25 @@ def _split(t: _SiteTable, sites: list[dict[str, Any]], settings: HybridSettings)
     order = sorted(ori)
     linked = [sites[k] for k in order]
     evs = events(linked, meta)
-    if len(evs) < settings.min_linked_sites:
+    if len(evs) < settings.min_linked_sites and not _single_flank_split_ok(
+        t, linked, evs, settings
+    ):
         return PhaseResult([members], UNCONFIRMED_SINGLE_SITE, sites, candidate=top_site(sites))
     orient = [ori[k] for k in order]
     wanted = {s["site"] for s in linked}
     all_feats = (
         feats
         if t.sample is members
-        else selected_features(t.cons, [m.seq for m in members], wanted, settings)
+        else selected_features(
+            t.cons,
+            [m.seq for m in members],
+            wanted,
+            settings,
+            threads=t.threads,
+            span_reads=members,
+            flank_anchors=t.flank_anchors,
+            flank_refs=t.flank_refs,
+        )
     )
     groups: list[list[SpanRead]] = [[], []]
     unassigned: list[SpanRead] = []
@@ -383,3 +506,35 @@ def _split(t: _SiteTable, sites: list[dict[str, Any]], settings: HybridSettings)
     if min(len(g) for g in groups) < settings.het_min_group * len(members):
         return PhaseResult([members], "unconfirmed_group_size", linked, candidate=top_site(linked))
     return PhaseResult(groups, "linked_sites", linked, unassigned=unassigned)
+
+
+def site_repeat(kind: str, pos: int, unit_bp: int) -> int:
+    """1-based repeat unit owning ``(kind, pos)`` (3'-boundary insertions belong to the preceding unit)."""
+    idx = pos - 1 if kind == "ins" and pos > 0 else pos
+    return idx // unit_bp + 1
+
+
+def quality_site(site: dict[str, Any], unit_bp: int) -> dict[str, Any]:
+    """Report record of a site dropped as explained by a low-accuracy read subset."""
+    kind, pos = site["site"]
+    return {
+        "repeat": site_repeat(kind, pos, unit_bp),
+        "kind": kind,
+        **{
+            k: site[k]
+            for k in ("major", "minor", "af", "af_high_quality", "quality_p", "af_bound_p")
+        },
+    }
+
+
+def quality_split_detail(sites: list[dict[str, Any]]) -> str:
+    """Selection-detail sentence for a single-event split made after dropping sites."""
+    named = "; ".join(
+        f"repeat {s['repeat']} ({s['kind']} {s['major']!r}>{s['minor']!r}, AF {s['af']}, "
+        f"high-quality AF {s['af_high_quality']})"
+        for s in sites
+    )
+    return (
+        " The equal-length peak was split on its single event after dropping site(s) "
+        f"explained by low-accuracy reads: {named}; a negative call stays blocked."
+    )

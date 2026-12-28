@@ -107,7 +107,12 @@ from muc_one_span.settings import DEFAULT_SETTINGS
     "--assay",
     type=click.Choice(["amplicon", "genomic"]),
     default=DEFAULT_SETTINGS.run.assay,
-    help="Library type, recorded for provenance only (default: amplicon).",
+    help=(
+        "Library type (default: amplicon). 'amplicon' applies primer masking "
+        "around flanking SNPs (rs4072037) and PCR-artifact relaxations; "
+        "'genomic' evaluates full flanks, disables PCR-only relaxations, and "
+        "flags diploid coverage skew."
+    ),
 )
 @record_run_status
 def run(
