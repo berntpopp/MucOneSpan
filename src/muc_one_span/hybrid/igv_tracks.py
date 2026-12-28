@@ -305,7 +305,11 @@ def write_igv_inputs(
             names.append(feature.name)
         units.extend(u.bed_line(contig, offset, i + 1) for i, u in enumerate(shown.units))
         if gene is not None:
-            genes.append(gene_bed_line(gene, vntr, offset, len(shown.sequence), contig))
+            bed_line = gene_bed_line(
+                gene, vntr, offset, len(shown.sequence), contig, contig_len=len(sequence)
+            )
+            if bed_line:
+                genes.append(bed_line)
     fasta = directory / "igv_reference.fa"
     fasta.write_text("".join(fasta_parts), encoding="utf-8")
     # itemRgb="On" makes IGV Desktop (and igv.js) colour the units by category.

@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 # (track name, BED path) annotation tracks shown above the alignments, in order.
 AnnotationTracks = list[tuple[str, Path]]
+_IGV_PREFERRED_ROWS_MARKER = "const preferredRowNames = "
 
 
 def _reference_lengths(fasta_path: Path) -> dict[str, int]:
@@ -131,8 +132,8 @@ def _validate_vcf_payloads(output_path: Path, configs: list[dict[str, str]]) -> 
                 output_path.unlink(missing_ok=True)
                 raise ValueError(
                     f"Malformed VCF track {name!r} from create_report: column header changed. "
-                    "Use a working igv-reports version (1.13.0 verified); 1.16.0 can "
-                    "concatenate the first variant into its header."
+                    "Use a working igv-reports version (1.13.0 verified); igv-reports >= 1.16.0 "
+                    "can concatenate the first variant into its header."
                 )
 
 
@@ -157,6 +158,7 @@ def run_igv_report(
     vcf_paths: dict[str, Path] | None = None,
     annotation_tracks: AnnotationTracks | None = None,
     window: int | None = None,
+    preferred_rows: list[str] | None = None,
 ) -> Path:
     """Execute igv-reports against the controlled offline template.
 
@@ -269,6 +271,16 @@ def run_igv_report(
             safe = js_json_literal(fragment, fallback)
             generated = generated[:value_start] + safe + generated[value_end:]
 
+        if generated.count(_IGV_PREFERRED_ROWS_MARKER) == 1:
+            pref_start = generated.index(_IGV_PREFERRED_ROWS_MARKER) + len(
+                _IGV_PREFERRED_ROWS_MARKER
+            )
+            pref_end = generated.find("\n", pref_start)
+            if pref_end == -1:
+                pref_end = len(generated)
+            safe_pref = js_json_literal(json.dumps(list(preferred_rows or [])), "[]") + ";"
+            generated = generated[:pref_start] + safe_pref + generated[pref_end:]
+
         if generated.count(IGV_REPORT_LIBRARY_MARKER) != 1:
             raise ValueError("Generated IGV sidecar does not contain verified library marker.")
         source = igv_library_source().decode("utf-8")
@@ -346,6 +358,7 @@ def build_igv_context(
     vcf_paths: dict[str, Path] | None = None,
     annotation_tracks: AnnotationTracks | None = None,
     window: int | None = None,
+    preferred_rows: list[str] | None = None,
 ) -> dict[str, Any]:
     """Prepare IGV report and extract context for template injection."""
     if report_igv == REPORT_IGV_OFF:
@@ -411,6 +424,7 @@ def build_igv_context(
                 window=window,
                 flanking=flanking,
                 report_igv=REPORT_IGV_SIDECAR,
+                preferred_rows=preferred_rows,
             )
             return {
                 "mode": REPORT_IGV_SIDECAR,

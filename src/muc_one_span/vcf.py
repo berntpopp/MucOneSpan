@@ -37,17 +37,32 @@ def _parse_ad(fmt: list[str], sample_fields: list[str]) -> tuple[str, list[int]]
     return "present", depths
 
 
-def _parse_af(fmt: list[str], sample_fields: list[str]) -> list[float]:
-    """Parse finite FORMAT/AF values, ignoring missing '.' entries."""
+def _parse_af(fmt: list[str], sample_fields: list[str]) -> list[tuple[int, float]]:
+    """Parse finite in-range [0, 1] FORMAT/AF ``(allele_idx, value)`` pairs.
+
+    Preserves 1-based ALT allele indices across missing ``.`` entries and
+    rejects non-finite (NaN/inf) or out-of-range (< 0 or > 1) entries.
+    """
     if "AF" not in fmt:
         return []
     try:
-        values = [
-            float(value) for value in sample_fields[fmt.index("AF")].split(",") if value != "."
-        ]
-    except (ValueError, IndexError):
+        raw = sample_fields[fmt.index("AF")]
+    except IndexError:
         return []
-    return [value for value in values if math.isfinite(value)]
+    if not raw:
+        return []
+    pairs: list[tuple[int, float]] = []
+    for allele_idx, token in enumerate(raw.split(","), start=1):
+        if token == ".":
+            continue
+        try:
+            value = float(token)
+        except ValueError:
+            return []
+        if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+            return []
+        pairs.append((allele_idx, value))
+    return pairs
 
 
 def _append_low_support_filter(current: str) -> str:
@@ -258,20 +273,19 @@ def haploid_genotype(
     ad_status, depths = _parse_ad(fmt, sample_fields)
     if ad_status == "negative":
         return None
-    fractions: list[float] = []
+    fractions: list[tuple[int, float]] = []
     if ad_status == "present":
         total_ad = sum(depths)
         if total_ad < min_informative_ad:
             return None
-        fractions = [depth / total_ad for depth in depths[1:]]
+        fractions = [(idx, depth / total_ad) for idx, depth in enumerate(depths[1:], start=1)]
     else:
         fractions = _parse_af(fmt, sample_fields)
     if not fractions:
         return None
-    best = max(fractions)
+    best_idx, best = max(fractions, key=lambda item: item[1])
     if best >= alt_fraction:
-        index = fractions.index(best) + 1
-        return f"{index}/{index}"
+        return f"{best_idx}/{best_idx}"
     return "0/0" if best < ref_fraction else None
 
 

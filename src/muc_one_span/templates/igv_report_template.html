@@ -91,7 +91,18 @@
 <script>
     const tableJson = "@TABLE_JSON@"
     const sessionDictionary = "@SESSION_DICTIONARY@"
+    const preferredRowNames = [];
     let igvBrowser = null;
+
+    function initialRowIndex() {
+        if (!tableJson || !tableJson.rows || !tableJson.rows.length) {
+            return 0;
+        }
+        const found = tableJson.rows.findIndex(function (rowData) {
+            return preferredRowNames.indexOf(String(rowData[rowData.length - 1])) !== -1;
+        });
+        return found === -1 ? 0 : found;
+    }
 
     function describeRow(headers, rowData) {
         const parts = [];
@@ -142,14 +153,15 @@
         });
 
         const body = table.createTBody();
+        const initial = initialRowIndex();
         tableJson.rows.forEach(function (rowData, rowIndex) {
             const row = body.insertRow();
             row.dataset.id = rowData[0];
-            row.setAttribute("aria-selected", String(rowIndex === 0));
+            row.setAttribute("aria-selected", String(rowIndex === initial));
             const action = row.insertCell();
             const button = document.createElement("button");
             button.type = "button";
-            button.textContent = rowIndex === 0 ? "Showing" : "Show";
+            button.textContent = rowIndex === initial ? "Showing" : "Show";
             button.setAttribute("aria-label", button.textContent + " " + describeRow(tableJson.headers, rowData));
             button.addEventListener("click", function () {
                 showSession(row, button);
@@ -181,8 +193,11 @@
             setState("No alignment session is available. The variant table remains complete.");
             return;
         }
+        const firstKey = tableJson && tableJson.rows && tableJson.rows.length
+            ? String(tableJson.rows[initialRowIndex()][0])
+            : sessionIds[0];
         const options = {
-            sessionURL: sessionDictionary[sessionIds[0]],
+            sessionURL: sessionDictionary[firstKey] || sessionDictionary[sessionIds[0]],
             showChromosomeWidget: false,
             showCenterGuide: true,
             search: false,

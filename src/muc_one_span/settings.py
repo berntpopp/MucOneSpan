@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -517,15 +517,19 @@ def load_settings(path: Path | None) -> RuntimeSettings:
             "effect; use calling.haploid_majority and calling.haploid_min_qual."
         )
     # Validate raw string types before converting paths, so coercion never hides errors.
-    run = asdict(settings.run)
-    run["reference"] = _resolve_path(settings.run.reference, path.resolve().parent)
-    run["clair3_model"] = _resolve_path(settings.run.clair3_model, path.resolve().parent)
-    return RuntimeSettings(
-        **{
-            **{f.name: getattr(settings, f.name) for f in fields(RuntimeSettings)},
-            "run": RunSettings(**run),
-            "repeat_dictionary": _resolve_path(settings.repeat_dictionary, path.resolve().parent),
-        }
+    base_dir = path.resolve().parent
+    return replace(
+        settings,
+        run=replace(
+            settings.run,
+            reference=_resolve_path(settings.run.reference, base_dir),
+            clair3_model=_resolve_path(settings.run.clair3_model, base_dir) or "",
+        ),
+        hybrid=replace(
+            settings.hybrid,
+            igv_gene_annotation=_resolve_path(settings.hybrid.igv_gene_annotation, base_dir),
+        ),
+        repeat_dictionary=_resolve_path(settings.repeat_dictionary, base_dir),
     )
 
 

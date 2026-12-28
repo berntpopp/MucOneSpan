@@ -347,6 +347,7 @@ class TestCallSubcommand:
         with (
             patch("muc_one_span.tools.check_tools", return_value=True),
             patch("muc_one_span.calling.run_tool", return_value=""),
+            patch("muc_one_span.calling.run_tool_pipeline"),
             patch(
                 "muc_one_span.vcf.run_tool", side_effect=lambda cmd: "S\n" if "-l" in cmd else ""
             ),

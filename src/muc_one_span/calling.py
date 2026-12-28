@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from muc_one_span.mapping import DEFAULT_MINIMAP2_PRESET
+from muc_one_span.mapping import DEFAULT_MINIMAP2_PRESET, _remaining
 from muc_one_span.phasing import (
     annotate_consensus_candidate,
     length_partition_selection,
@@ -17,7 +18,8 @@ from muc_one_span.phasing import (
 from muc_one_span.read_phasing import haplotag_and_split_reads, phase_same_length_reads
 from muc_one_span.settings import DEFAULT_SETTINGS, CallingSettings, ReadPhasingSettings
 from muc_one_span.stage_concordance import PILEUP_VCF_NAME, annotate_stage_concordance
-from muc_one_span.tools import run_tool
+from muc_one_span.tool_pipeline import validate_timeout
+from muc_one_span.tools import run_tool, run_tool_pipeline
 from muc_one_span.vcf import filter_vcf, parse_vcf_genotypes, parse_vcf_variants
 
 __all__ = [
@@ -119,14 +121,17 @@ def _extract_and_remap_reads(
     output_dir: Path,
     threads: int = DEFAULT_SETTINGS.run.threads,
     preset: str = DEFAULT_MINIMAP2_PRESET,
+    *,
+    timeout: float = DEFAULT_SETTINGS.run.mapping_timeout,
 ) -> Path:
-    """Extract reads from cluster contigs, convert to FASTQ, remap to peak contig.
+    """Extract reads from cluster contigs, stream to FASTQ, and remap to peak contig.
 
     Reads from the ladder mapping are spread across multiple contigs in a
     cluster (e.g. contig_48 through contig_54).  Clair3 needs all reads
     aligned to a *single* reference contig to call variants.  This function
-    extracts the cluster reads, converts to FASTQ, extracts the single peak
-    contig as a mini-reference, and remaps with minimap2.
+    extracts the cluster reads, streams them to FASTQ, extracts the single peak
+    contig as a mini-reference, and remaps via a streaming ``minimap2 | samtools sort``
+    pipeline under one monotonic timeout budget.
 
     Args:
         bam_path: Full ladder mapping BAM.
@@ -136,10 +141,13 @@ def _extract_and_remap_reads(
         output_dir: Working directory for intermediate files.
         threads: Thread count for minimap2/samtools.
         preset: minimap2 preset (default ``"map-hifi"``). Use ``"lr:hq"`` for ONT.
+        timeout: Finite positive timeout in seconds for the remap pipeline.
 
     Returns:
         Path to the remapped, sorted, indexed BAM.
     """
+    validate_timeout(timeout)
+    deadline = time.monotonic() + timeout
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Extract reads from all cluster contigs (ladder coordinates; intermediate)
@@ -147,61 +155,58 @@ def _extract_and_remap_reads(
         bam_path, cluster_contigs, output_dir, output_name="cluster_reads.bam"
     )
 
-    # 2. Convert to FASTQ, then drop the cluster BAM so allele_reads.bam is only
-    #    ever the remapped single-contig BAM.
+    # 2. Stream BAM -> FASTQ directly to disk, then drop the cluster BAM so
+    #    allele_reads.bam is only ever the remapped single-contig BAM.
     fastq_path = output_dir / "cluster_reads.fq"
-    stdout = run_tool(["samtools", "fastq", str(cluster_bam)])
-    fastq_path.write_text(stdout)
-    cluster_bam.unlink(missing_ok=True)
-    Path(f"{cluster_bam}.bai").unlink(missing_ok=True)
+    try:
+        try:
+            with fastq_path.open("wb") as fq_out:
+                run_tool_pipeline(
+                    [["samtools", "fastq", str(cluster_bam)]],
+                    timeout=_remaining(deadline),
+                    stdout=fq_out,
+                )
+        finally:
+            cluster_bam.unlink(missing_ok=True)
+            Path(f"{cluster_bam}.bai").unlink(missing_ok=True)
 
-    # 3. Extract peak contig as mini-reference
-    contig_ref = output_dir / f"{peak_contig}.fa"
-    stdout = run_tool(
-        [
-            "samtools",
-            "faidx",
-            str(reference_path),
-            peak_contig,
-        ]
-    )
-    contig_ref.write_text(stdout)
-    run_tool(["samtools", "faidx", str(contig_ref)])
+        # 3. Extract peak contig as mini-reference
+        contig_ref = output_dir / f"{peak_contig}.fa"
+        stdout = run_tool(
+            ["samtools", "faidx", str(reference_path), peak_contig],
+            timeout=_remaining(deadline),
+        )
+        contig_ref.write_text(stdout)
+        run_tool(["samtools", "faidx", str(contig_ref)], timeout=_remaining(deadline))
 
-    # 4. Remap to peak contig
-    sam_path = output_dir / "remapped.sam"
-    sam_output = run_tool(
-        [
-            "minimap2",
-            "-a",
-            "-x",
-            preset,
-            "-t",
-            str(threads),
-            str(contig_ref),
-            str(fastq_path),
-        ]
-    )
-    sam_path.write_text(sam_output)
-
-    # 5. Sort and index
-    remapped_bam = output_dir / "allele_reads.bam"
-    run_tool(
-        [
-            "samtools",
-            "sort",
-            "-@",
-            str(threads),
-            "-o",
-            str(remapped_bam),
-            str(sam_path),
-        ]
-    )
-    run_tool(["samtools", "index", str(remapped_bam)])
-
-    # Clean up intermediates
-    sam_path.unlink(missing_ok=True)
-    fastq_path.unlink(missing_ok=True)
+        # 4. Stream minimap2 | samtools sort directly to BAM (never buffer SAM in RAM)
+        remapped_bam = output_dir / "allele_reads.bam"
+        run_tool_pipeline(
+            [
+                [
+                    "minimap2",
+                    "-a",
+                    "-x",
+                    preset,
+                    "-t",
+                    str(threads),
+                    str(contig_ref),
+                    str(fastq_path),
+                ],
+                [
+                    "samtools",
+                    "sort",
+                    "-@",
+                    str(threads),
+                    "-o",
+                    str(remapped_bam),
+                ],
+            ],
+            timeout=_remaining(deadline),
+        )
+        run_tool(["samtools", "index", str(remapped_bam)], timeout=_remaining(deadline))
+    finally:
+        fastq_path.unlink(missing_ok=True)
 
     return remapped_bam
 
@@ -266,6 +271,7 @@ def disambiguate_same_length_alleles(
     preset: str = DEFAULT_MINIMAP2_PRESET,
     *,
     read_phase: bool | None = None,
+    mapping_timeout: float = DEFAULT_SETTINGS.run.mapping_timeout,
     settings: CallingSettings | None = None,
     read_phasing_settings: ReadPhasingSettings | None = None,
 ) -> dict[str, Path]:
@@ -298,6 +304,7 @@ def disambiguate_same_length_alleles(
         merged_dir,
         threads,
         preset=preset,
+        timeout=mapping_timeout,
     )
 
     # Run Clair3
@@ -397,6 +404,20 @@ def disambiguate_same_length_alleles(
                 )
                 allele["read_phasing"] = read_phasing
                 allele["reads"] = hp_count
+                if (
+                    "primary_alignment_records" in allele
+                    or "depth_status" in allele
+                    or "depth_threshold" in allele
+                ):
+                    allele["primary_alignment_records"] = hp_count
+                    if "depth_status" in allele or "depth_threshold" in allele:
+                        threshold = allele.get(
+                            "depth_threshold",
+                            DEFAULT_SETTINGS.allele_selection.min_allele_primary_records,
+                        )
+                        allele["depth_threshold"] = threshold
+                        allele["depth_basis"] = "primary_alignment_records"
+                        allele["depth_status"] = "adequate" if hp_count >= threshold else "low"
                 allele["allele_genotype_status"] = genotype_status
                 allele["heterozygous_sites"] = heterozygous
                 allele["independent_haplotype_evidence"] = selector == 1
@@ -468,6 +489,7 @@ def call_variants_per_allele(
     preset: str = DEFAULT_MINIMAP2_PRESET,
     *,
     read_phase: bool | None = None,
+    mapping_timeout: float = DEFAULT_SETTINGS.run.mapping_timeout,
     settings: CallingSettings | None = None,
     read_phasing_settings: ReadPhasingSettings | None = None,
 ) -> dict[str, Path]:
@@ -517,6 +539,7 @@ def call_variants_per_allele(
             platform=platform,
             preset=preset,
             read_phase=read_phase,
+            mapping_timeout=mapping_timeout,
             settings=settings,
             read_phasing_settings=read_phasing_settings,
         )
@@ -540,6 +563,9 @@ def call_variants_per_allele(
         cluster_contigs = allele_info.get("cluster_contigs", [contig_name])
         allele_dir = output_dir / allele_key
 
+        # Split thread budget across parallel alleles to avoid CPU oversubscription
+        per_allele_threads = max(1, threads // len(allele_keys))
+
         # Extract reads from ALL contigs in the cluster, then remap to
         # the peak contig.  Reads spread across multiple ladder contigs
         # due to length variation; Clair3 needs them all aligned to a
@@ -550,8 +576,9 @@ def call_variants_per_allele(
             contig_name,
             reference_path,
             allele_dir,
-            threads,
+            per_allele_threads,
             preset=preset,
+            timeout=mapping_timeout,
         )
 
         # Run Clair3 against the single-contig reference (created during
@@ -559,8 +586,6 @@ def call_variants_per_allele(
         # avoids Clair3 scanning 150 empty contigs.
         contig_ref = allele_dir / f"{contig_name}.fa"
         clair3_dir = allele_dir / "clair3"
-        # Split thread budget across parallel alleles to avoid CPU oversubscription
-        per_allele_threads = max(1, threads // len(allele_keys))
         vcf = run_clair3(
             allele_bam,
             contig_ref,

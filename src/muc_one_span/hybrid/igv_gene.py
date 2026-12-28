@@ -92,10 +92,22 @@ def display_flanks(
 
 
 def gene_bed_line(
-    model: GeneModel, vntr: tuple[int, int], left_bp: int, allele_len: int, contig: str
+    model: GeneModel,
+    vntr: tuple[int, int],
+    left_bp: int,
+    allele_len: int,
+    contig: str,
+    contig_len: int | None = None,
 ) -> str:
-    """BED12 transcript feature on one display contig (``+``: transcript orientation)."""
+    """BED12 transcript feature on one display contig (``+``: transcript orientation).
+
+    Projected exon and CDS coordinates are clipped to ``[0, contig_len]`` (or
+    ``[0, +inf)`` when ``contig_len`` is omitted), dropping any exons that fall
+    completely outside the contig. Returns ``""`` when no exon overlaps the contig.
+    """
     start, end = vntr
+    if contig_len is not None and contig_len < 0:
+        raise ValueError(f"contig_len must be >= 0, got {contig_len}")
 
     def project(g: int) -> int:
         if g > end:
@@ -104,9 +116,21 @@ def gene_bed_line(
             return left_bp + allele_len + (start - 1 - g)
         raise ValueError(f"position {g} lies inside the VNTR region")
 
-    blocks = sorted((project(b), project(a) + 1) for a, b in merged_exons(model, vntr))
+    raw_blocks = sorted((project(b), project(a) + 1) for a, b in merged_exons(model, vntr))
+    blocks: list[tuple[int, int]] = []
+    for block_start, block_end in raw_blocks:
+        lo = max(block_start, 0)
+        hi = min(block_end, contig_len) if contig_len is not None else block_end
+        if lo < hi:
+            blocks.append((lo, hi))
+    if not blocks:
+        return ""
     tx_start, tx_end = blocks[0][0], blocks[-1][1]
-    thick_start, thick_end = project(model.cds[1]), project(model.cds[0]) + 1
+    raw_thick_start, raw_thick_end = project(model.cds[1]), project(model.cds[0]) + 1
+    thick_start = min(max(raw_thick_start, tx_start), tx_end)
+    thick_end = min(max(raw_thick_end, tx_start), tx_end)
+    if thick_start >= thick_end:
+        thick_start = thick_end = tx_start
     sizes = ",".join(str(b - a) for a, b in blocks)
     starts = ",".join(str(a - tx_start) for a, _ in blocks)
     return (

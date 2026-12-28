@@ -261,6 +261,10 @@ def _resolve_frameshift_origin(
             fs_unit_len = unit_bounds[fs_rep_idx] - fs_bp_start
             fs_symbol = symbols[fs_rep_idx - 1] if symbols else ""
         else:
+            # Track the last entry into target_frame (without breaking early) so
+            # compound alleles that transiently shift, return to frame 0, and
+            # re-enter target_frame anchor downstream_frameshifted_repeats and
+            # muc1_fs_vntr_aa on the continuous terminal segment reaching Exon 2.
             target_frame = 1 if reading_frame_shift == "+1_mod3" else 2
             cum_frame = 0
             for idx in range(total_units):

@@ -35,6 +35,21 @@ from muc_one_span.classify_types import (
 from muc_one_span.classify_types import (
     SequenceClassification as SequenceClassification,
 )
+from muc_one_span.classify_windows import (
+    best_distance_window as _best_distance_window,
+)
+from muc_one_span.classify_windows import (
+    build_closest_result as _build_closest_result,
+)
+from muc_one_span.classify_windows import (
+    closest_repeat_distance as _closest_repeat_distance,
+)
+from muc_one_span.classify_windows import (
+    probe_sizes_generator as _probe_sizes_generator,
+)
+from muc_one_span.classify_windows import (
+    score_next_unit as _score_next_unit,
+)
 from muc_one_span.config import RepeatDictionary
 from muc_one_span.muc1_fs import analyze_classified_allele, reading_frame_shift_label
 from muc_one_span.repeat_alignment import (
@@ -88,70 +103,18 @@ def classify_repeat(
         }
 
     # No exact match -- find closest by edit distance
-    best_id = ""
-    best_dist = float("inf")
-
-    for repeat_id, ref_seq in repeat_dict.repeats.items():
-        dist = edit_distance(ref_seq, sequence)
-        if dist < best_dist:
-            best_dist = dist
-            best_id = repeat_id
-
-    # Characterize the specific differences
-    ref_seq = repeat_dict.repeats[best_id]
-    diffs = characterize_differences(ref_seq, sequence)
-
-    # Calculate identity percentage based on alignment length
-    max_len = max(len(ref_seq), len(sequence))
-    identity_pct = round((1 - best_dist / max_len) * 100, 1) if max_len > 0 else 0.0
-
-    # Determine if differences contain indels
-    has_indels = any(d["type"] in ("insertion", "deletion") for d in diffs)
-
-    # Signed net change determines the downstream reading frame.
-    net_indel_bases = _compute_net_indel(diffs)
-    is_frameshift = has_indels and (net_indel_bases % 3 != 0)
-
-    result: dict = {
-        "type": "unknown",
-        "match": "closest",
-        "closest_match": best_id,
-        "edit_distance": best_dist,
-        "identity_pct": identity_pct,
-        "confidence": identity_pct / 100,
-        "differences": diffs,
-        "net_indel_bases": net_indel_bases,
-    }
-
-    if has_indels:
-        result["classification"] = "mutation"
-        result["frameshift"] = is_frameshift
-        result["reading_frame_shift"] = reading_frame_shift_label(net_indel_bases)
-    else:
-        result["classification"] = (
-            "novel_repeat" if best_dist > effective.novel_repeat_edit_distance else "variant"
-        )
-
-    return result
+    best_id, best_dist = _closest_repeat_distance(sequence, repeat_dict, distance_fn=edit_distance)
+    return _build_closest_result(
+        sequence,
+        best_id,
+        best_dist,
+        repeat_dict,
+        effective,
+        characterize_fn=characterize_differences,
+    )
 
 
-def _probe_sizes_generator(
-    unit_length: int,
-    remaining: int,
-    settings: ClassificationSettings,
-    *,
-    max_indel_probe: int | None = None,
-) -> list[int]:
-    """Generate probe sizes: canonical first, then small-to-large."""
-    probe_limit = settings.max_indel_probe if max_indel_probe is None else max_indel_probe
-    sizes = [min(unit_length, remaining)]
-    for ps in range(
-        max(unit_length - probe_limit, max(1, int(unit_length * settings.minimum_unit_fraction))),
-        min(unit_length + probe_limit + 1, remaining + 1),
-    ):
-        if ps != unit_length:
-            sizes.append(ps)
-    return sizes
+_DEFAULT_CLASSIFY_REPEAT = classify_repeat
 
 
 def _classify_backward(
@@ -286,76 +249,143 @@ def _forward_classify(
         best_window_size = unit_length
 
         # --- Phase 1: Check ALL probe sizes for exact match ---
-        # First check canonical size for standard repeats (common case).
-        # Then check ALL sizes for mutation templates (which are non-60bp).
-        # Mutation templates take priority over canonical-size standard matches
-        # because they explain the actual biological repeat length.
+        # Track both standard repeat and mutation template exact hits. When both
+        # match at the same position (e.g. X vs X:dupA when the next repeat starts
+        # with a benign G>A SNP), use a 1-unit lookahead over (unit_i, unit_{i+1})
+        # so fewer total indels/downstream edits win.
         exact_found = False
         canonical_result: dict | None = None
+        canonical_size: int | None = None
+        mutation_result: dict | None = None
+        mutation_size: int | None = None
 
         for probe_size in _probe_sizes_generator(
             unit_length, remaining, effective, max_indel_probe=probe_limit
         ):
             window = sequence[pos : pos + probe_size]
-            # Check mutation templates first (variable-length exact matches)
-            if repeat_dict.mutated_sequences and window in repeat_dict.mutated_sequences:
+            if (
+                mutation_result is None
+                and repeat_dict.mutated_sequences
+                and window in repeat_dict.mutated_sequences
+            ):
                 parent, mname = repeat_dict.mutated_sequences[window]
-                best_result = {
+                mutation_result = {
                     "type": f"{parent}:{mname}",
                     "match": "exact",
                     "confidence": 1.0,
                     "mutation_name": mname,
                     "parent_repeat": parent,
                 }
-                best_window_size = probe_size
-                best_dist = 0
-                exact_found = True
-                break
-            # Check standard repeats
-            if window in repeat_dict.seq_to_id and canonical_result is None:
+                mutation_size = probe_size
+            if canonical_result is None and window in repeat_dict.seq_to_id:
                 canonical_result = {
                     "type": repeat_dict.seq_to_id[window],
                     "match": "exact",
                     "confidence": 1.0,
                 }
+                canonical_size = probe_size
+            if mutation_result is not None and canonical_result is not None:
+                break
 
-        # Use canonical match if no mutation template found
-        if not exact_found and canonical_result is not None:
-            best_result = canonical_result
-            best_window_size = unit_length
+        if canonical_result is not None and mutation_result is not None:
+            assert canonical_size is not None and mutation_size is not None
+            c_next_indels, c_next_edits = _score_next_unit(
+                sequence,
+                pos + canonical_size,
+                repeat_dict,
+                unit_length,
+                probe_limit,
+                effective,
+                distance_fn=edit_distance,
+                characterize_fn=characterize_differences,
+            )
+            m_next_indels, m_next_edits = _score_next_unit(
+                sequence,
+                pos + mutation_size,
+                repeat_dict,
+                unit_length,
+                probe_limit,
+                effective,
+                distance_fn=edit_distance,
+                characterize_fn=characterize_differences,
+            )
+            mut_parent = mutation_result["parent_repeat"]
+            m_unit_indels = 1 if mutation_size != len(repeat_dict.repeats[mut_parent]) else 0
+            canon_score = (c_next_indels, c_next_edits, 0)
+            mut_score = (m_unit_indels + m_next_indels, m_next_edits, 1)
+            if canon_score < mut_score:
+                best_result, best_window_size = canonical_result, canonical_size
+            else:
+                best_result, best_window_size = mutation_result, mutation_size
             best_dist = 0
             exact_found = True
+        elif mutation_result is not None and mutation_size is not None:
+            best_result, best_window_size, best_dist, exact_found = (
+                mutation_result,
+                mutation_size,
+                0,
+                True,
+            )
+        elif canonical_result is not None and canonical_size is not None:
+            best_result, best_window_size, best_dist, exact_found = (
+                canonical_result,
+                canonical_size,
+                0,
+                True,
+            )
 
         # --- Phase 2: Edit distance fallback (only if no exact match) ---
         if not exact_found:
-            # Try canonical size first
-            if remaining >= unit_length:
-                window = sequence[pos : pos + unit_length]
-                result = classify_repeat(window, repeat_dict, settings=effective)
-                if result is not None:
-                    dist = 0 if result["match"] == "exact" else result.get("edit_distance", 999)
-                    best_dist = dist
-                    best_result = result
-                    best_window_size = unit_length
-
-            if best_dist > 0:
-                for probe_size in range(
-                    max(unit_length - probe_limit, minimum_size),
-                    min(unit_length + probe_limit + 1, remaining + 1),
-                ):
-                    if probe_size == unit_length:
-                        continue
-                    window = sequence[pos : pos + probe_size]
+            if classify_repeat is _DEFAULT_CLASSIFY_REPEAT:
+                best_id, cand_dist, best_window_size = _best_distance_window(
+                    sequence,
+                    pos,
+                    remaining,
+                    repeat_dict,
+                    unit_length,
+                    probe_limit,
+                    effective,
+                    distance_fn=edit_distance,
+                )
+                if best_id:
+                    best_dist = cand_dist
+                    best_result = _build_closest_result(
+                        sequence[pos : pos + best_window_size],
+                        best_id,
+                        cand_dist,
+                        repeat_dict,
+                        effective,
+                        characterize_fn=characterize_differences,
+                    )
+            else:
+                # Preserve patched classify_repeat call sites in tests/callers.
+                if remaining >= unit_length:
+                    window = sequence[pos : pos + unit_length]
                     result = classify_repeat(window, repeat_dict, settings=effective)
-                    if result is None:
-                        continue
-                    dist = 0 if result["match"] == "exact" else result.get("edit_distance", 999)
-                    if dist < best_dist:
+                    if result is not None:
+                        dist = 0 if result["match"] == "exact" else result.get("edit_distance", 999)
                         best_dist = dist
                         best_result = result
-                        best_window_size = probe_size
-                    if best_dist <= effective.early_stop_edit_distance:
-                        break
+                        best_window_size = unit_length
+
+                if best_dist > 0:
+                    for probe_size in range(
+                        max(unit_length - probe_limit, minimum_size),
+                        min(unit_length + probe_limit + 1, remaining + 1),
+                    ):
+                        if probe_size == unit_length:
+                            continue
+                        window = sequence[pos : pos + probe_size]
+                        result = classify_repeat(window, repeat_dict, settings=effective)
+                        if result is None:
+                            continue
+                        dist = 0 if result["match"] == "exact" else result.get("edit_distance", 999)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_result = result
+                            best_window_size = probe_size
+                        if best_dist <= effective.early_stop_edit_distance:
+                            break
 
         if best_result is None:
             raise RuntimeError(

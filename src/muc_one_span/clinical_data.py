@@ -15,7 +15,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 SCHEMA_VERSION = 1
 ENA_FIELDS = (
@@ -36,19 +36,36 @@ REQUIRED_ENA_COLUMNS = {
 }
 
 
+_STUDY_ACCESSION_RE = re.compile(r"^(?:PRJ[EDN][A-Z][0-9]+|[EDS]RP[0-9]+)$")
+
+
+def _study_accession(value: Any) -> str:
+    if not isinstance(value, str) or _STUDY_ACCESSION_RE.fullmatch(value) is None:
+        raise ValueError(f"invalid ENA study accession: {value!r}")
+    return value
+
+
 def fetch_inventory(study: str) -> dict[str, Any]:
     """Fetch and convert the complete ENA read-run report for ``study``."""
-    url = (
-        "https://www.ebi.ac.uk/ena/portal/api/filereport?"
-        f"accession={study}&result=read_run&fields={ENA_FIELDS}&format=tsv&download=false"
+    accession = _study_accession(study)
+    query = urlencode(
+        {
+            "accession": accession,
+            "result": "read_run",
+            "fields": ENA_FIELDS,
+            "format": "tsv",
+            "download": "false",
+        },
+        safe=",",
     )
+    url = f"https://www.ebi.ac.uk/ena/portal/api/filereport?{query}"
     try:
         with urllib.request.urlopen(url, timeout=60) as response:
             text = response.read().decode("utf-8")
     except (OSError, UnicodeError, urllib.error.URLError) as exc:
-        raise ValueError(f"Could not retrieve ENA inventory for {study}: {exc}") from exc
+        raise ValueError(f"Could not retrieve ENA inventory for {accession}: {exc}") from exc
     retrieved = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    return inventory_from_tsv(text, study=study, source_url=url, retrieved_at=retrieved)
+    return inventory_from_tsv(text, study=accession, source_url=url, retrieved_at=retrieved)
 
 
 def inventory_from_tsv(

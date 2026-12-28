@@ -196,13 +196,22 @@ def map_cmd(
 def alleles(input_path: str, min_coverage: int, output_dir: str) -> None:
     """Determine allele lengths from mapping."""
     from muc_one_span.alleles import detect_alleles, parse_idxstats
+    from muc_one_span.config import load_repeat_dictionary
     from muc_one_span.mapping import get_idxstats
+    from muc_one_span.selection_qc import annotate_selection_qc
 
     validate_stage_options()
     bam = Path(input_path)
     idxstats_output = get_idxstats(bam)
     counts = parse_idxstats(idxstats_output)
     settings = current_settings()
+    rd = load_repeat_dictionary(
+        Path(settings.repeat_dictionary) if settings.repeat_dictionary else None
+    )
+    try:
+        settings.allele_selection.validate_repeat_length(rd.repeat_length_bp)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--config") from exc
     result = detect_alleles(
         counts,
         min_coverage,
@@ -210,7 +219,9 @@ def alleles(input_path: str, min_coverage: int, output_dir: str) -> None:
         settings=settings.allele_selection,
         reference_layout=settings.reference_layout,
         platform=settings.run.platform,
+        repeat_length_bp=rd.repeat_length_bp,
     )
+    annotate_selection_qc(result, settings.allele_selection)
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -304,6 +315,7 @@ def call(
         min_qual=min_qual,
         platform=platform,
         preset=preset,
+        mapping_timeout=current_settings().run.mapping_timeout,
         settings=current_settings().calling,
         read_phasing_settings=current_settings().read_phasing,
     )

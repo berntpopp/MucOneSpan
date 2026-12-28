@@ -57,8 +57,11 @@ class TestCallVariantsPerAllele:
         }
 
     @patch("muc_one_span.vcf.run_tool")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_heterozygous_processes_both_alleles(self, mock_run_tool, mock_vcf_tool, tmp_path):
+    def test_heterozygous_processes_both_alleles(
+        self, mock_run_tool, _mock_pipe, mock_vcf_tool, tmp_path
+    ):
         """For a heterozygous sample, both allele_1 and allele_2 are processed."""
         mock_run_tool.return_value = ""
         mock_vcf_tool.side_effect = lambda cmd: "SAMPLE\n" if "-l" in cmd else ""
@@ -74,8 +77,9 @@ class TestCallVariantsPerAllele:
         assert "allele_2" in result
 
     @patch("muc_one_span.vcf.run_tool")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_homozygous_skips_allele_2(self, mock_run_tool, mock_vcf_tool, tmp_path):
+    def test_homozygous_skips_allele_2(self, mock_run_tool, _mock_pipe, mock_vcf_tool, tmp_path):
         """For a homozygous sample, allele_2 is skipped."""
         mock_run_tool.return_value = ""
         mock_vcf_tool.side_effect = lambda cmd: "SAMPLE\n" if "-l" in cmd else ""
@@ -91,8 +95,9 @@ class TestCallVariantsPerAllele:
         assert "allele_2" not in result
 
     @patch("muc_one_span.vcf.run_tool")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_returns_dict_of_vcf_paths(self, mock_run_tool, mock_vcf_tool, tmp_path):
+    def test_returns_dict_of_vcf_paths(self, mock_run_tool, _mock_pipe, mock_vcf_tool, tmp_path):
         """Results map allele keys to Path objects."""
         mock_run_tool.return_value = ""
         mock_vcf_tool.side_effect = lambda cmd: "SAMPLE\n" if "-l" in cmd else ""
@@ -108,8 +113,11 @@ class TestCallVariantsPerAllele:
             assert isinstance(path, Path)
 
     @patch("muc_one_span.vcf.run_tool")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_fallback_contig_name_from_length(self, mock_run_tool, mock_vcf_tool, tmp_path):
+    def test_fallback_contig_name_from_length(
+        self, mock_run_tool, _mock_pipe, mock_vcf_tool, tmp_path
+    ):
         """When contig_name is absent, falls back to contig_<length>."""
         mock_run_tool.return_value = ""
         mock_vcf_tool.side_effect = lambda cmd: "SAMPLE\n" if "-l" in cmd else ""
@@ -137,8 +145,11 @@ class TestCallVariantsPerAllele:
         assert "allele_1" in result
 
     @patch("muc_one_span.vcf.run_tool")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool")
-    def test_platform_and_preset_threaded_through(self, mock_run_tool, mock_vcf_tool, tmp_path):
+    def test_platform_and_preset_threaded_through(
+        self, mock_run_tool, mock_pipe, mock_vcf_tool, tmp_path
+    ):
         """platform and preset are forwarded: minimap2 gets -x lr:hq, clair3 gets --platform=ont."""
         mock_run_tool.return_value = ""
         mock_vcf_tool.side_effect = lambda cmd: "SAMPLE\n" if "-l" in cmd else ""
@@ -151,7 +162,9 @@ class TestCallVariantsPerAllele:
         call_variants_per_allele(bam, ref, alleles, tmp_path, platform="ont", preset="lr:hq")
 
         all_calls = [c[0][0] for c in mock_run_tool.call_args_list]
-        minimap2_calls = [cmd for cmd in all_calls if cmd[0] == "minimap2"]
+        minimap2_calls = [
+            cmd for call in mock_pipe.call_args_list for cmd in call.args[0] if cmd[0] == "minimap2"
+        ]
         clair3_calls = [cmd for cmd in all_calls if cmd[0] == "run_clair3.sh"]
 
         assert minimap2_calls, "minimap2 was not called"
@@ -177,11 +190,12 @@ class TestDisambiguateSameLengthAlleles:
     """Tests for disambiguate_same_length_alleles."""
 
     @patch("muc_one_span.vcf.run_tool", return_value="")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool", return_value="")
     @patch("muc_one_span.calling.parse_vcf_genotypes", return_value=[])
     @pytest.mark.parametrize("stale", [False, True])
     def test_empty_variants_leave_identity_unresolved(
-        self, mock_geno, mock_run, mock_vcf_tool, tmp_path, stale
+        self, mock_geno, mock_run, _mock_pipe, mock_vcf_tool, tmp_path, stale
     ):
         alleles = {
             "allele_1": {"contig_name": "contig_51", "cluster_contigs": ["contig_51"]},
@@ -218,12 +232,15 @@ class TestDisambiguateSameLengthAlleles:
             assert field not in alleles["allele_2"]
 
     @patch("muc_one_span.vcf.run_tool", return_value="")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool", return_value="")
     @patch(
         "muc_one_span.calling.parse_vcf_genotypes",
         return_value=[{"chrom": "c", "pos": 100, "ref": "A", "alt": "T", "genotype": "0/1"}],
     )
-    def test_het_variants_returns_two_alleles(self, mock_geno, mock_run, mock_vcf_tool, tmp_path):
+    def test_het_variants_returns_two_alleles(
+        self, mock_geno, mock_run, _mock_pipe, mock_vcf_tool, tmp_path
+    ):
         alleles = {
             "allele_1": {"contig_name": "contig_51", "cluster_contigs": ["contig_51"]},
             "allele_2": {"contig_name": "contig_51", "cluster_contigs": ["contig_51"]},
@@ -239,10 +256,11 @@ class TestDisambiguateSameLengthAlleles:
         assert alleles["allele_2"]["consensus_haplotype"] == 2
 
     @patch("muc_one_span.vcf.run_tool", return_value="")
+    @patch("muc_one_span.calling.run_tool_pipeline")
     @patch("muc_one_span.calling.run_tool", return_value="")
     @patch("muc_one_span.calling.parse_vcf_genotypes", return_value=[])
     def test_platform_and_preset_threaded_through(
-        self, mock_geno, mock_run, mock_vcf_tool, tmp_path
+        self, mock_geno, mock_run, mock_pipe, mock_vcf_tool, tmp_path
     ):
         """platform and preset are forwarded: minimap2 gets -x lr:hq, clair3 gets --platform=ont."""
         alleles = {
@@ -259,7 +277,9 @@ class TestDisambiguateSameLengthAlleles:
         )
 
         all_calls = [c[0][0] for c in mock_run.call_args_list]
-        minimap2_calls = [cmd for cmd in all_calls if cmd[0] == "minimap2"]
+        minimap2_calls = [
+            cmd for call in mock_pipe.call_args_list for cmd in call.args[0] if cmd[0] == "minimap2"
+        ]
         clair3_calls = [cmd for cmd in all_calls if cmd[0] == "run_clair3.sh"]
 
         assert minimap2_calls, "minimap2 was not called"
