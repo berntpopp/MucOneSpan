@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-28
+
 ### Added
 
 - **Parent-relative PCR slippage verification (`hybrid/slippage*.py`):** Fail-closed
@@ -1120,7 +1122,8 @@ Known limits (clinically relevant; details in `docs/reference/limitations.md`):
 - Project scaffolding with uv, ruff, mypy, pytest, CI
 - Initial pipeline implementation
 
-[Unreleased]: https://github.com/berntpopp/MucOneSpan/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/berntpopp/MucOneSpan/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/berntpopp/MucOneSpan/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/berntpopp/MucOneSpan/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/berntpopp/MucOneSpan/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/berntpopp/MucOneSpan/compare/v0.16.0...v0.16.1
