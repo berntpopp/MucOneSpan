@@ -52,18 +52,28 @@ def assign_read(seq: str, refs: dict[str, str], margin: int, max_error_rate: flo
     ``margin`` and ``max_error_rate`` have no default: callers source them from
     ``HybridSettings.assign_margin``/``assign_max_error_rate`` (never a hidden literal).
     """
+    if not refs:
+        raise ValueError("no reference to assign against")
+    # Any reference needing more than max_edits + margin edits can neither be on-target
+    # nor narrow an on-target winner's margin below ``margin``; capping k lets edlib
+    # abort early on off-target reads without changing any assignment decision.
+    cap = int(max_error_rate * len(seq)) + max(0, margin)
     best: Assignment | None = None
+    best_min = cap + 2
     for oriented in (seq, rc(seq)):
-        dist = {name: edit_distance_infix(oriented, ref) for name, ref in refs.items()}
+        dist: dict[str, int] = {}
+        for name, ref in refs.items():
+            d = edit_distance_infix(oriented, ref, k=cap)
+            dist[name] = cap + 1 if d < 0 else d
         ranked = sorted(dist.values())
         gap = ranked[1] - ranked[0] if len(ranked) > 1 else len(seq)
-        winner = min(dist, key=lambda k: dist[k])
+        winner = min(dist, key=lambda k: (dist[k], k))
         cand = Assignment(winner if gap >= margin else None, gap, dist, oriented)
-        if best is None or ranked[0] < min(best.distances.values()):
+        if best is None or ranked[0] < best_min:
             best = cand
-    if best is None:
-        raise ValueError("no reference to assign against")
-    if min(best.distances.values()) > max_error_rate * len(seq):
+            best_min = ranked[0]
+    assert best is not None
+    if best_min > max_error_rate * len(seq):
         return Assignment(OFF_TARGET, best.margin, best.distances, best.oriented)
     return best
 

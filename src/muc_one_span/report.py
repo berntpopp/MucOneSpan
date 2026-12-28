@@ -22,11 +22,17 @@ from typing import Any
 from muc_one_span.clinical_gates import (
     LOW_DEPTH_STATUSES,
     allele_gate_reasons,
+    compound_frameshift_reasons,
     depth_assessed,
     depth_gate_failure,
+    genomic_stoichiometry_warnings,
+    inherit_allele_muc1_fs,
+    is_benign_in_frame,
     mutation_blockers,
 )
+from muc_one_span.config import RepeatDictionary, load_repeat_dictionary
 from muc_one_span.decision_settings import resolve_decision_settings
+from muc_one_span.muc1_fs import summarize_summary_muc1_fs
 from muc_one_span.nomenclature import enrich_mutation_record
 from muc_one_span.report_assets import (
     REPORT_IGV_MODES,
@@ -36,12 +42,18 @@ from muc_one_span.report_assets import (
 )
 from muc_one_span.settings import ClinicalDecisionSettings
 from muc_one_span.stage_concordance import stage_concordance_caveats, stage_concordance_reasons
+from muc_one_span.subclonal_qc import extract_subclonal_qc, subclonal_qc_reasons
 from muc_one_span.version import __version__
 
 
-def _enrich_mutation_nomenclature(mutation: dict) -> dict:
+def _enrich_mutation_nomenclature(
+    mutation: dict, repeat_dict: RepeatDictionary | None = None
+) -> dict:
     """Enrich a detected mutation dict with HGVS cDNA and repeat form."""
-    return enrich_mutation_record(mutation)
+    return enrich_mutation_record(mutation, repeat_dict=repeat_dict)
+
+
+_DEFAULT_ENRICH_MUTATION = _enrich_mutation_nomenclature
 
 
 # Readable labels for status enums the HTML report shows; any other value is rendered
@@ -137,25 +149,34 @@ def compute_clinical_decision(
 
     pathogenic_mutations: list[dict[str, Any]] = []
     uncertain_mutations: list[dict[str, Any]] = []
+    benign_mutations: list[dict[str, Any]] = []
     for allele_key, acls in classifications.items():
         if not isinstance(acls, dict):
             continue
         carrier = carriers.get(allele_key) or {}
+        allele_muc1_fs = acls.get("muc1_fs") if isinstance(acls.get("muc1_fs"), dict) else None
         for mut in acls.get("mutations", []):
             if not isinstance(mut, dict):
                 continue
             mut_copy = dict(mut)
             mut_copy["allele"] = allele_key
-            blockers = mutation_blockers(mut)
+            inherit_allele_muc1_fs(mut_copy, allele_muc1_fs)
+            depth_blockers: list[str] = []
             carrier_depth = depth_gate_failure(carrier, assessed=assessed)
             if carrier_depth in LOW_DEPTH_STATUSES:
-                blockers.append("carrying allele is below the per-allele depth gate")
+                depth_blockers.append("carrying allele is below the per-allele depth gate")
             elif carrier_depth is not None:
-                blockers.append(f"carrying allele depth status {carrier_depth!r} is not adequate")
+                depth_blockers.append(
+                    f"carrying allele depth status {carrier_depth!r} is not adequate"
+                )
             if low_coverage:
-                blockers.append("total read depth is below the diagnostic threshold")
+                depth_blockers.append("total read depth is below the diagnostic threshold")
+            blockers = mutation_blockers(mut_copy) + depth_blockers
             mut_copy["decision_blockers"] = blockers
-            (uncertain_mutations if blockers else pathogenic_mutations).append(mut_copy)
+            if is_benign_in_frame(mut_copy) and not depth_blockers:
+                benign_mutations.append(mut_copy)
+            else:
+                (uncertain_mutations if blockers else pathogenic_mutations).append(mut_copy)
 
     ambiguous_bases = sum(
         acls.get("ambiguous_bases", 0)
@@ -200,6 +221,21 @@ def compute_clinical_decision(
         for caveat in stage_concordance_caveats(a1, "Allele 1")
         + stage_concordance_caveats(a2, "Allele 2")
     ]
+    benign_notes = [
+        (
+            f"{str(m.get('allele', 'allele')).replace('_', ' ').title()}: "
+            f"Confirmed benign in-frame variant ({m.get('name') or m.get('mutation_name')} "
+            f"at repeat unit {m.get('repeat_index', 'N/A')}) — does not produce MUC1-fs."
+        )
+        for m in benign_mutations
+    ]
+    muc1_fs_summary = summary.get("muc1_fs_summary")
+    if not isinstance(muc1_fs_summary, dict):
+        muc1_fs_summary = summarize_summary_muc1_fs(summary)
+    compound_reasons = compound_frameshift_reasons(summary, muc1_fs_summary)
+    skew_warnings = genomic_stoichiometry_warnings(summary)
+    subclonal_qc = None if pathogenic_mutations else extract_subclonal_qc(summary)
+    subclonal_reasons = subclonal_qc_reasons(subclonal_qc)
 
     if pathogenic_mutations:
         state = "PATHOGENIC"
@@ -230,10 +266,13 @@ def compute_clinical_decision(
             details.append(
                 f"{allele_name}: Additional uncertain variant ({m_name} at repeat {rep_idx}) observed."
             )
+        details.extend(benign_notes)
         details.extend(
-            f"Quality caveat: {reason}" for reason in selection_reasons + reconstruction_reasons
+            f"Quality caveat: {reason}"
+            for reason in selection_reasons + reconstruction_reasons + compound_reasons
         )
         details.extend(stage_caveats)
+        details.extend(skew_warnings)
         summary_text = (
             "A pathogenic frameshift variant was identified in the MUC1 VNTR region. "
             "This finding is consistent with autosomal dominant tubulointerstitial "
@@ -250,6 +289,8 @@ def compute_clinical_decision(
         or bool(uncertain_mutations)
         or bool(reconstruction_reasons)
         or bool(selection_reasons)
+        or bool(compound_reasons)
+        or bool(subclonal_reasons)
     ):
         state = "INCONCLUSIVE"
         title = "Inconclusive / Quality Warning"
@@ -277,12 +318,16 @@ def compute_clinical_decision(
                 f"{allele_name}: Observed sequence variant ({m_name} at repeat {rep_idx}) "
                 f"is inconclusive ({blocker_text or 'in-frame or ambiguous localization/support'})."
             )
+        reasons.extend(compound_reasons)
+        reasons.extend(subclonal_reasons)
         if reconstruction_reasons:
             reasons.extend(reconstruction_reasons)
         reasons.extend(selection_reasons)
         if not reasons:
             reasons.append("Quality control metrics did not meet validation standards.")
+        reasons.extend(benign_notes)
         reasons.extend(stage_caveats)
+        reasons.extend(skew_warnings)
         summary_text = (
             "The test result is inconclusive due to execution, quality or coverage limitations. "
             "No definitive clinical call can be rendered."
@@ -305,7 +350,9 @@ def compute_clinical_decision(
         details = [
             f"Allele 1: {a1.get('length', 'N/A')} repeats ({a1.get('canonical_repeats', 'N/A')} canonical units) - {a1.get('reads', 0)} reads",
             f"Allele 2: {a2.get('length', 'N/A')} repeats ({a2.get('canonical_repeats', 'N/A')} canonical units) - {a2.get('reads', 0)} reads",
+            *benign_notes,
             *stage_caveats,
+            *skew_warnings,
         ]
         recommendations = (
             "A negative result significantly reduces the likelihood of ADTKD-MUC1 caused by "
@@ -321,18 +368,23 @@ def compute_clinical_decision(
         or bool(alleles.get("homozygous"))
         or (bool(a1) and not bool(a2))
     )
-    if is_single_length and not pathogenic_mutations:
+    if is_single_length and state != "PATHOGENIC":
         multiplicity_caveat = (
             "Single allele length observed; second allele not established. "
             "Preferential PCR amplification or allelic drop-out cannot be excluded; "
             "apparent homozygosity should be interpreted with clinical caution."
         )
-    elif is_single_length and pathogenic_mutations:
+    elif is_single_length and state == "PATHOGENIC":
         multiplicity_caveat = (
             "Single allele length observed with pathogenic mutation; second allele not established. "
             "A second unamplified or co-migrating wild-type or mutated allele cannot be excluded."
         )
 
+    rs4072037 = {
+        k: dict(v["rs4072037"])
+        for k, v in (("allele_1", a1), ("allele_2", a2))
+        if isinstance(v.get("rs4072037"), dict)
+    }
     return {
         "execution": execution,
         "state": state,
@@ -344,6 +396,11 @@ def compute_clinical_decision(
         "details": details,
         "recommendations": recommendations,
         "multiplicity_caveat": multiplicity_caveat,
+        "benign_mutations": benign_mutations,
+        "muc1_fs_summary": muc1_fs_summary,
+        "subclonal_qc": subclonal_qc,
+        "warnings": skew_warnings,
+        **({"rs4072037": rs4072037} if rs4072037 else {}),
         "thresholds": {
             "max_ambiguous_bases": decision_settings.max_ambiguous_bases,
             "legacy_min_total_reads": decision_settings.legacy_min_total_reads,
@@ -370,6 +427,7 @@ def generate_report(
     igv_flanking: int = 0,
     igv_window: int | None = None,
     igv_preferred_rows: list[str] | None = None,
+    repeat_dict: RepeatDictionary | None = None,
 ) -> Path:
     """Render pipeline results as a self-contained HTML report.
 
@@ -402,6 +460,8 @@ def generate_report(
         igv_flanking: Bases of reads/reference embedded around every locus row.
         igv_window: Optional initial view width around every locus row.
         igv_preferred_rows: Locus names to open first (the first one in the table).
+        repeat_dict: Optional repeat dictionary forwarded to nomenclature enrichment
+            so custom dictionaries are respected without reloading bundled JSON.
 
     Returns:
         The resolved *output_path* after writing the report.
@@ -430,15 +490,29 @@ def generate_report(
 
     versions = tool_versions or summary.get("tool_versions", {})
 
-    # Enrich classifications with HGVS nomenclature
+    # Enrich classifications with HGVS nomenclature (load dictionary at most once).
     classifications = summary.get("classifications", {})
+    use_default_enrich = _enrich_mutation_nomenclature is _DEFAULT_ENRICH_MUTATION
+    has_mutations = any(
+        isinstance(acls, dict) and bool(acls.get("mutations")) for acls in classifications.values()
+    )
+    effective_rd = (
+        repeat_dict
+        if repeat_dict is not None
+        else (load_repeat_dictionary() if (use_default_enrich and has_mutations) else None)
+    )
     enriched_classifications = {}
     for akey, acls in classifications.items():
         if isinstance(acls, dict):
             cls_copy = dict(acls)
             if "mutations" in cls_copy:
                 cls_copy["mutations"] = [
-                    _enrich_mutation_nomenclature(m) for m in cls_copy["mutations"]
+                    (
+                        _enrich_mutation_nomenclature(m, repeat_dict=effective_rd)
+                        if use_default_enrich
+                        else _enrich_mutation_nomenclature(m)
+                    )
+                    for m in cls_copy["mutations"]
                 ]
             enriched_classifications[akey] = cls_copy
         else:
@@ -483,6 +557,9 @@ def generate_report(
         summary=summary_copy,
         clinical_decision=decision,
         multiplicity_caveat=decision.get("multiplicity_caveat"),
+        muc1_fs_summary=decision.get("muc1_fs_summary"),
+        subclonal_qc=decision.get("subclonal_qc"),
+        rs4072037=decision.get("rs4072037"),
         detailed_repeats=detailed_repeats,
         tool_versions=versions,
         pipeline_version=summary.get("pipeline_version", __version__),

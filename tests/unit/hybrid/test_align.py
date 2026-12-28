@@ -83,3 +83,41 @@ def test_infix_hit_returns_none_when_locations_list_is_empty(
     monkeypatch.setattr(align, "edlib", stub)
     assert align.infix_hit("ACGT", "ACGT", 0) is None
     assert stub.calls == ["locations", "path"]
+
+
+def test_infix_hit_does_not_retry_path_when_no_match_within_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When editDistance < 0, there is no match within k so task='path' must not be called."""
+    stub = _StubEdlib(
+        locations_result={"editDistance": -1, "locations": None, "cigar": None},
+        path_result={"editDistance": -1, "locations": None, "cigar": None},
+    )
+    monkeypatch.setattr(align, "edlib", stub)
+    assert align.infix_hit("ACGT", "TTTT", 0) is None
+    assert stub.calls == ["locations"]
+
+
+def test_project_and_cigar_ops_handle_empty_and_none_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Degenerate empty inputs or unresolved edlib locations must not raise TypeError."""
+    assert align.cigar_ops(None) == []
+    assert align.cigar_ops("") == []
+    empty_partial = align.project("", "ACGT", partial=True)
+    assert (
+        empty_partial.cols == [None, None, None, None]
+        and empty_partial.first == empty_partial.last == 0
+    )
+    empty_global = align.project("", "ACGT", partial=False)
+    assert empty_global.cols == ["-", "-", "-", "-"] and empty_global.last == 4
+    empty_cons = align.project("ACGT", "", partial=True)
+    assert empty_cons.cols == [] and empty_cons.ins == {0: "ACGT"}
+
+    stub = _StubEdlib(
+        locations_result={"editDistance": 0, "locations": [(None, -1)], "cigar": "4="},
+        path_result={"editDistance": 0, "locations": [(None, -1)], "cigar": "4="},
+    )
+    monkeypatch.setattr(align, "edlib", stub)
+    unresolved = align.project("ACGT", "ACGT", partial=True)
+    assert unresolved.cols == [None, None, None, None] and unresolved.first == unresolved.last == 0

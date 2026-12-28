@@ -23,20 +23,24 @@ UNIT_LENGTH: int = 60
 MUC1_TRANSCRIPT_ID: str = "NM_001204286.1"
 MUC1_GENOMIC_REGION_HG38: str = "chr1:155188487-155192239"
 
+_VRBACKA_2025 = (
+    "Vrbacka et al. 2025 (doi:10.1101/2025.09.06.673538; JASN 2026 doi:10.1681/ASN.0000001103)"
+)
+
 KNOWN_VARIANTS: dict[str, str] = {
     "59dupC": "Kirby et al. 2013 (PMID:23396133); Wenzel et al. 2018 (PMID:29520014)",
-    "56_59dupCCCC": "Vrbacka et al. 2025 (doi:10.1101/2024.11.14.623419)",
-    "58_59insG": "Olinger et al. 2020 (PMID:32647000)",
-    "60dupA": "Olinger et al. 2020 (PMID:32647000)",
+    "56_59dupCCCC": _VRBACKA_2025,
+    "58_59insG": f"Olinger et al. 2020 (PMID:32647000); {_VRBACKA_2025}",
+    "60dupA": f"Olinger et al. 2020 (PMID:32647000); {_VRBACKA_2025}",
     "55delinsAT": "Olinger et al. 2020 (PMID:32647000)",
     "54_56delinsAT": "Olinger et al. 2020 (PMID:32647000)",
     "1_5delGCCCA": "Saei et al. 2023 (PMID:37456840)",
     "30_31insCAGGCCGGCCCCGGGCTCCGGACAC": "Saei et al. 2023 (PMID:37456840)",
-    "23dupC": "Vrbacka et al. 2025 (doi:10.1101/2024.11.14.623419)",
-    "57_58insG": "Vrbacka et al. 2025 (doi:10.1101/2024.11.14.623419)",
-    "53_54insG": "Vrbacka et al. 2025 (doi:10.1101/2024.11.14.623419)",
-    "54dupG": "Vrbacka et al. 2025 (doi:10.1101/2024.11.14.623419)",
-    "53_54insA": "Vrbacka et al. 2025 (doi:10.1101/2024.11.14.623419)",
+    "23dupC": _VRBACKA_2025,
+    "54_55insG": _VRBACKA_2025,
+    "54_55insA": _VRBACKA_2025,
+    "42_57dupGGGCTCCACCGCCCCC": _VRBACKA_2025,
+    "22_35delCCGGACACCAGGCC": _VRBACKA_2025,
 }
 
 _COMPLEMENT = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
@@ -174,10 +178,10 @@ def repeat_form(unit: str, start: int, end: int, inserted: str) -> str | None:
     return f"{tract_start}{base}[{count}]>{tract_start}{base}[{new_count}]"
 
 
-def classify_event(start: int, end: int, inserted: str) -> str:
+def classify_event(start: int, end: int, inserted: str, unit_sequence: str = CANONICAL_UNIT) -> str:
     """Classify the molecular event type of a normalized edit."""
     if end < start:
-        return "duplication" if is_duplication(CANONICAL_UNIT, start, inserted) else "insertion"
+        return "duplication" if is_duplication(unit_sequence, start, inserted) else "insertion"
     if not inserted:
         return "deletion"
     if start == end and len(inserted) == 1:
@@ -350,7 +354,16 @@ def enrich_mutation_record(
     mut_name = str(enriched.get("mutation_name", ""))
     closest_type = str(enriched.get("closest_type", "X"))
     vcf_support = bool(enriched.get("vcf_support", False))
-    support_reads = 10 if vcf_support else (3 if enriched.get("frameshift") else 1)
+    read_support = enriched.get("read_support")
+    if isinstance(read_support, dict) and read_support.get("status") == "supported":
+        raw_n = read_support.get("n")
+        support_reads = (
+            int(raw_n) if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) else 0
+        )
+    elif vcf_support:
+        support_reads = 10
+    else:
+        support_reads = 3 if enriched.get("frameshift") else 1
     repeat_idx = enriched.get("repeat_index")
 
     start: int | None = None
@@ -384,7 +397,7 @@ def enrich_mutation_record(
                 end = int(ch.get("end", start)) - 1
                 inserted = str(ch.get("sequence", ""))
             else:
-                end = start
+                end = int(ch.get("end", start))
                 inserted = str(ch.get("sequence", ""))
 
     # 2. If not found in repeat_dict, check known canonical variants directly
@@ -432,12 +445,17 @@ def enrich_mutation_record(
         return enriched
 
     assert start is not None and end is not None and inserted is not None
+    unit_seq = (
+        repeat_dict.repeats.get(closest_type, CANONICAL_UNIT)
+        if repeat_dict and hasattr(repeat_dict, "repeats")
+        else CANONICAL_UNIT
+    )
     rec = name_variant_call(
         start,
         end,
         inserted,
         unit_symbol=closest_type,
-        unit_sequence=CANONICAL_UNIT,
+        unit_sequence=unit_seq,
         support_reads=support_reads,
         independent_sources=1,
         repeat_index=repeat_idx,

@@ -308,3 +308,13 @@ def test_pairwise_linkage_read_floor_is_read_from_settings() -> None:
     strict = dataclasses.replace(S, phase_min_pair_reads=len(members) + 1)
     res = split_by_linked_sites(synth.allele(TWO_UNITS), members, strict, random.Random(S.seed))
     assert res.basis == "unconfirmed_single_site" and res.candidate is not None
+
+
+def test_frustrated_sign_cycle_is_rejected_fail_closed() -> None:
+    """An odd-negative-edge cycle cannot be consistently oriented and must be omitted."""
+    from muc_one_span.hybrid.phase import _components
+
+    # 0 --(+1)--> 1 --(+1)--> 2 --(-1)--> 0: contradictory orientations around the triangle.
+    frustrated = {0: {1: 1, 2: -1}, 1: {0: 1, 2: 1}, 2: {1: 1, 0: -1}, 3: {4: -1}, 4: {3: -1}}
+    comps = _components(frustrated)
+    assert comps == [{3: 1, 4: -1}]

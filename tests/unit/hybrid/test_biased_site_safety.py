@@ -44,9 +44,9 @@ WILD_TYPE = ["X"] * N_UNITS
 DUPA = ["X"] * EVENT_UNIT + [base.DUPA]
 # Reads per allele: more than the phase sample, as at the case's depth.
 N_PER_ALLELE = S.phase_max_site_reads
-# Seeds whose het insertion the strand test refused before the fix (seed 0 passed it
-# and became a single candidate site); the end-to-end tests use all of them.
-SEEDS = (1, 2, 3)
+# Seeds whose het insertion the strand test refuses under canonical read sorting
+# (seed 0 passes it and becomes a single candidate site); end-to-end tests use all of them.
+SEEDS = (6, 7, 10)
 ALL_SEEDS = (0, *SEEDS)
 # One-base (deletion, insertion) stutter of the C7 runs by read strand, as measured at
 # the event's C7 run in the case: read short in ~45% of "+" but ~5% of "-" reads. Only
@@ -145,7 +145,9 @@ def test_strand_biased_sites_keep_only_het_level_refused_columns() -> None:
     """Sites below the candidate floor (het_af_min) are never kept; wild type has none."""
     cons = synth.allele(WILD_TYPE)
     for records, expect in ((_wild(SEEDS[0]), False), (_het(SEEDS[0]), True)):
-        members = categorize_reads(records, base.ANCH, S).spanning
+        members = sorted(
+            categorize_reads(records, base.ANCH, S).spanning, key=lambda m: (m.name, m.seq)
+        )
         sample = random.Random(S.seed).sample(members, S.phase_max_site_reads)
         feats, meta = features(cons, [m.seq for m in sample], S)
         sites = strand_biased_sites(feats, [m.strand for m in sample], meta, S)

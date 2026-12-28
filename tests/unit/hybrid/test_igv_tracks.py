@@ -132,3 +132,98 @@ def test_written_inputs_hold_flanked_display_alleles_rows_and_tracks(tmp_path: P
     assert int(mutated[1]) == FLANK + UNIT_START and int(mutated[2]) == FLANK + UNIT_START + UNIT
     genes = tracks["MUC1 gene"].read_text().splitlines()
     assert [g.split("\t")[0] for g in genes] == ["hybrid_allele_1", "hybrid_allele_2"]
+
+
+def test_unit_category_colors_pre_after_canonical_and_variant_repeats() -> None:
+    from muc_one_span.hybrid.igv_tracks import unit_category
+
+    for pre in ("1", "2", "3", "4", "4p", "5", "5C"):
+        assert unit_category(pre, synth.RD) == "pre"
+    for after in ("6", "6p", "7", "8", "9"):
+        assert unit_category(after, synth.RD) == "after"
+    assert unit_category("X", synth.RD) == "canonical"
+    for variant in ("A", "B", "C", "W", "aH", "bJ", "?unknown"):
+        assert unit_category(variant, synth.RD) == "variant"
+    for mut in ("X:dupC", "5:dupC", "Xm"):
+        assert unit_category(mut, synth.RD) == "mutation"
+
+
+def test_display_allele_guards_missing_repeat_index_and_unknown_closest_type() -> None:
+    seq = synth.allele(["X"] * 4)
+    result = classify_sequence(seq, synth.RD)
+    result["mutations_detected"] = [
+        {"mutation_name": "unlocalized"},  # missing repeat_index
+        {"repeat_index": 6, "closest_type": "NO_SUCH_UNIT", "mutation_name": "mystery"},
+    ]
+    shown = display_allele("allele_1", seq, result, synth.RD)
+    assert shown.sequence == seq
+    assert shown.mutations == []
+    assert shown.units[5].category == "mutation"
+
+
+def test_write_igv_inputs_uses_actual_left_flank_length_when_shorter_than_requested(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    short_rd = replace(synth.RD, flanking_left="ACGT" * 5, flanking_right="TGCA" * 5)
+    seq = synth.allele(["X"] * 3)
+    files = write_igv_inputs(
+        tmp_path,
+        {"allele_1": seq},
+        {"allele_1": classify_sequence(seq, short_rd)},
+        short_rd,
+        (500, 500),
+    )
+    (locus_row,) = [line.split("\t") for line in files.loci.read_text().splitlines()]
+    assert locus_row[:3] == ["hybrid_allele_1", "20", str(20 + len(seq))]
+    unit_rows = [
+        line.split("\t") for line in dict(files.tracks)["Repeat units"].read_text().splitlines()[1:]
+    ]
+    assert int(unit_rows[0][1]) == 20
+
+
+def test_align_assigned_reads_preserves_duplicate_qnames_and_cleans_up_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muc_one_span.hybrid import igv_alignment
+
+    fq = tmp_path / "reads.fastq"
+    fq.write_text("@dup\nACGTACGT\n+\nIIIIIIII\n", encoding="utf-8")
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">hybrid_allele_1\nACGTACGT\n>hybrid_allele_2\nACGTACGT\n", encoding="utf-8")
+    seen: dict[str, str] = {}
+
+    def fake_map(reads: Path, _ref: Path, out_dir: Path, _threads: int, **_kw: object) -> Path:
+        seen[out_dir.name] = reads.read_text(encoding="utf-8")
+        if out_dir.name == "allele_2":
+            raise RuntimeError("boom")
+        bam = out_dir / "mapping.bam"
+        bam.write_bytes(b"")
+        return bam
+
+    monkeypatch.setattr(igv_alignment, "map_reads", fake_map)
+    with pytest.raises(RuntimeError, match="boom"):
+        igv_alignment.align_assigned_reads(
+            fq,
+            ref,
+            {"allele_1": ["dup"], "allele_2": ["dup"]},
+            tmp_path,
+            threads=1,
+            preset="map-ont",
+            timeout=10.0,
+        )
+    assert set(seen) == {"allele_1", "allele_2"}
+    assert "@dup" in seen["allele_1"] and "@dup" in seen["allele_2"]
+    assert not (tmp_path / "allele_1").exists() and not (tmp_path / "allele_2").exists()
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        igv_alignment.align_assigned_reads(
+            fq,
+            ref,
+            {"allele_1": ["dup"]},
+            tmp_path,
+            threads=1,
+            preset="map-ont",
+            timeout=0.0,
+        )

@@ -185,6 +185,18 @@ class HybridSettings:
     smear_test_inter_allele: bool = True
     dimer_recognition: bool = True
     dimer_max_parent_frac: float = 0.05
+    # Whole-unit PCR slippage shadows (-2u, -1u, +1u of an accepted parent peak):
+    # minority peaks verified structurally and sequence-wise as whole-unit in-frame
+    # copies of an accepted parent allele with no novel frameshift are relabelled
+    # 'pcr_slippage' (outside GATE_RELEVANT_REJECTIONS) and kept out of parent
+    # consensus/support. Caps calibrated against PRJEB92208 amplicon controls
+    # (median -1u ~14.2% on-peak, -2u ~2-3%, +1u ~1.1%). Fail-closed otherwise.
+    slippage_recognition: bool = True
+    slippage_max_parent_frac_minus1: float = 0.25
+    slippage_max_parent_frac_minus2: float = 0.08
+    slippage_max_parent_frac_plus1: float = 0.05
+    slippage_verify_max_reads: int = 40
+    slippage_min_concordance: float = 0.90
     # Task 15i read-support guard: a below-top or inter-allele candidate holding at least
     # smear_guard_top_frac x the top peak's reads is never smear-tested (it faces the
     # allele support rules instead: accepted, or gate-relevant). A real 93-unit allele
@@ -360,6 +372,11 @@ class HybridSettings:
     polish_max_reads: int = 120
     polish_partial_min_units: float = 1.0
     qc_residual_max_reads: int = 200
+    # Wave-2 streaming reservoir cap, primer-guarded flank slices, and genomic skew guard.
+    max_spanning_reads_cap: int = 12000
+    flank_slice_bp: int = 80
+    amplicon_primer_guard_bp: int = 25
+    genomic_skew_ratio_threshold: float = 3.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -441,6 +458,20 @@ class HybridSettings:
         _boolean("hybrid.smear_test_inter_allele", self.smear_test_inter_allele)
         _boolean("hybrid.dimer_recognition", self.dimer_recognition)
         _number("hybrid.dimer_max_parent_frac", self.dimer_max_parent_frac, 0, 1)
+        _boolean("hybrid.slippage_recognition", self.slippage_recognition)
+        for name in (
+            "slippage_max_parent_frac_minus1",
+            "slippage_max_parent_frac_minus2",
+            "slippage_max_parent_frac_plus1",
+            "slippage_min_concordance",
+        ):
+            _number(f"hybrid.{name}", getattr(self, name), 0, 1)
+        if self.slippage_max_parent_frac_minus2 > self.slippage_max_parent_frac_minus1:
+            raise ValueError(
+                "hybrid.slippage_max_parent_frac_minus2 must be <= "
+                "hybrid.slippage_max_parent_frac_minus1"
+            )
+        _integer("hybrid.slippage_verify_max_reads", self.slippage_verify_max_reads, 1)
         _number("hybrid.smear_guard_top_frac", self.smear_guard_top_frac, 0, 1)
         if self.smear_guard_top_frac == 0:
             raise ValueError("hybrid.smear_guard_top_frac must be > 0")
@@ -514,3 +545,9 @@ class HybridSettings:
         _number("hybrid.event_max_alternative_frac", self.event_max_alternative_frac, 0, 1)
         _integer("hybrid.event_min_reads", self.event_min_reads, 1)
         _number("hybrid.event_min_alt_frac", self.event_min_alt_frac, 0, 1)
+        _integer("hybrid.max_spanning_reads_cap", self.max_spanning_reads_cap, 1)
+        _integer("hybrid.flank_slice_bp", self.flank_slice_bp, 0)
+        _integer("hybrid.amplicon_primer_guard_bp", self.amplicon_primer_guard_bp, 0)
+        _number("hybrid.genomic_skew_ratio_threshold", self.genomic_skew_ratio_threshold, 1.0)
+        if self.genomic_skew_ratio_threshold <= 1.0:
+            raise ValueError("hybrid.genomic_skew_ratio_threshold must be > 1.0")

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from muc_one_span.classification_summary import _qual_to_confidence
 from muc_one_span.config import RepeatDictionary
+from muc_one_span.settings import DEFAULT_SETTINGS, ConfidenceSettings
 
 _IUPAC = {
     frozenset("AC"): "M",
@@ -172,4 +174,77 @@ def mutation_concordance(
         if len(set(indices)) > 1:
             for index in indices:
                 result[index] = ("localization_ambiguous", [])
+    return result
+
+
+def validate_mutations_against_vcf(
+    classification_result: dict,
+    vcf_variants: list[dict] | None = None,
+    flank_length: int = 500,
+    unit_length: int = 60,
+    boundary_repeats: int | None = None,
+    boundary_penalty: float | None = None,
+    *,
+    sequence: str | None = None,
+    repeat_dict: RepeatDictionary | None = None,
+    consensus_context: dict | None = None,
+    settings: ConfidenceSettings | None = None,
+) -> dict:
+    """Annotate exact VCF sequence concordance and heuristic evidence weights.
+
+    Exact support requires actual reference/consensus replay context, the observed
+    VNTR sequence and dictionary. Legacy position/QUAL-only records cannot prove
+    variant identity. This is concordance with the source VCF, not independent
+    validation. ``flank_length``/``unit_length`` remain compatibility arguments.
+    """
+    result = classification_result.copy()
+    result["mutations_detected"] = [m.copy() for m in result.get("mutations_detected", [])]
+    result["repeats"] = [r.copy() for r in result.get("repeats", [])]
+
+    if vcf_variants is None:
+        return result
+
+    effective = settings or DEFAULT_SETTINGS.confidence
+    boundary_count = effective.boundary_repeats if boundary_repeats is None else boundary_repeats
+    boundary_weight = effective.boundary_penalty if boundary_penalty is None else boundary_penalty
+    total_repeats = len(result["repeats"])
+    support = mutation_concordance(result, vcf_variants, sequence, repeat_dict, consensus_context)
+
+    for mutation in result["mutations_detected"]:
+        repeat_idx = mutation["repeat_index"]
+        status, supporting = support[repeat_idx]
+        mutation["vcf_support"] = bool(supporting)
+        mutation["vcf_support_status"] = status
+        mutation["vcf_qual"] = max((v.get("qual") or 0.0 for v in supporting), default=0.0)
+
+        # Check if mutation is near the allele boundary.
+        # Only apply to alleles long enough for boundary to be meaningful
+        # (at least 2x boundary_repeats).
+        is_boundary = (
+            total_repeats > 2 * boundary_count and repeat_idx > total_repeats - boundary_count
+        )
+        mutation["boundary"] = is_boundary
+
+        # Adjust confidence in the corresponding repeat
+        if repeat_idx - 1 < len(result["repeats"]):
+            repeat_result = result["repeats"][repeat_idx - 1]
+            base_confidence = repeat_result.get("confidence", 1.0)
+            if supporting:
+                vcf_score = _qual_to_confidence(mutation["vcf_qual"], settings=effective)
+            elif status == "absent":
+                vcf_score = effective.absent_weight
+            else:
+                vcf_score = 1.0
+            confidence = base_confidence * vcf_score
+            # Apply boundary penalty for mutations near allele ends
+            if is_boundary:
+                confidence *= boundary_weight
+            repeat_result["confidence"] = round(confidence, 4)
+
+    # Recompute allele_confidence
+    confidences = [r.get("confidence", 1.0) for r in result["repeats"]]
+    result["allele_confidence"] = (
+        round(sum(confidences) / len(confidences), 4) if confidences else 0.0
+    )
+
     return result

@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Sequence
 from statistics import NormalDist
 from typing import Any
 
-from muc_one_span.hybrid.evidence import event_allele_fraction
+from muc_one_span.hybrid.evidence import event_allele_fraction, event_allele_fraction_weighted
 from muc_one_span.settings import HybridSettings
 
 Site = tuple[str, int]
@@ -78,8 +79,19 @@ def length_prob(profile: ShiftProfile, strand: str, observed: int, true_len: int
     return p[max(-cap, min(cap, observed - true_len)) + cap]
 
 
+def _loglik_weighted(buckets: Sequence[tuple[tuple[float, float], int]], f: float) -> float:
+    total = 0.0
+    one_minus_f = 1.0 - f
+    for (p1, p0), w in buckets:
+        prob = f * p1 + one_minus_f * p0
+        if prob <= 0.0:
+            return -math.inf
+        total += w * math.log(prob)
+    return total
+
+
 def _loglik(obs: list[tuple[float, float]], f: float) -> float:
-    return sum(math.log(f * p1 + (1 - f) * p0) for p1, p0 in obs)
+    return _loglik_weighted(list(Counter(obs).items()), f)
 
 
 def run_mixture(
@@ -121,6 +133,26 @@ def run_mixture(
     return weight, math.erfc(math.sqrt(stat / 2))
 
 
+def share_lower_bound_weighted(
+    buckets: Sequence[tuple[tuple[float, float], int]], alpha: float
+) -> float:
+    """One-sided lower confidence bound (level 1 - ``alpha``) over weighted unique buckets."""
+    best = event_allele_fraction_weighted(buckets)
+    if best <= 0:
+        return 0.0
+    z = NormalDist().inv_cdf(1 - alpha)
+    floor = _loglik_weighted(buckets, best) - z * z / 2
+    lo, hi = 0.0, best
+    while True:
+        mid = (lo + hi) / 2
+        if mid <= lo or mid >= hi:
+            return hi
+        if _loglik_weighted(buckets, mid) < floor:
+            lo = mid
+        else:
+            hi = mid
+
+
 def share_lower_bound(obs: list[tuple[float, float]], alpha: float) -> float:
     """One-sided lower confidence bound (level 1 - ``alpha``) of a mixture weight.
 
@@ -131,17 +163,6 @@ def share_lower_bound(obs: list[tuple[float, float]], alpha: float) -> float:
     The log-likelihood is concave, so bisection finds it; the loop ends when the float
     interval cannot shrink any further (no tolerance tunable). A weight of 0 gives 0.
     """
-    best = event_allele_fraction(obs)
-    if best <= 0:
+    if not obs:
         return 0.0
-    z = NormalDist().inv_cdf(1 - alpha)
-    floor = _loglik(obs, best) - z * z / 2
-    lo, hi = 0.0, best
-    while True:
-        mid = (lo + hi) / 2
-        if mid <= lo or mid >= hi:
-            return hi
-        if _loglik(obs, mid) < floor:
-            lo = mid
-        else:
-            hi = mid
+    return share_lower_bound_weighted(list(Counter(obs).items()), alpha)

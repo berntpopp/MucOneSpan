@@ -63,3 +63,11 @@ def test_run_is_still_importable_from_cli() -> None:
     from muc_one_span.cli_run import run as moved
 
     assert run is moved and main.commands["run"] is moved
+
+
+def test_assay_help_describes_amplicon_and_genomic_modes() -> None:
+    res = CliRunner().invoke(main, ["run", "--help"])
+    assert res.exit_code == 0, res.output
+    text = " ".join(res.output.split())
+    assert "provenance only" not in text
+    assert "amplicon" in text and "genomic" in text and "rs4072037" in text

@@ -291,3 +291,65 @@ def test_enrich_mutation_record() -> None:
     enriched_inframe = enrich_mutation_record(m_novel_inframe)
     assert enriched_inframe["confidence_tier"] == NomenclatureRecord.TIER_C
     assert enriched_inframe["is_known_variant"] is False
+
+
+def test_hybrid_read_support_tier_a_and_non_x_unit_normalization() -> None:
+    """Hybrid read_support.n promotes known calls to Tier_A and uses closest_type sequence."""
+    from muc_one_span.config import load_repeat_dictionary
+    from muc_one_span.nomenclature import classify_event
+
+    rd = load_repeat_dictionary()
+    m_hybrid_dupc = {
+        "repeat_index": 19,
+        "closest_type": "X",
+        "mutation_name": "dupC",
+        "frameshift": True,
+        "vcf_support": False,
+        "read_support": {"status": "supported", "n": 40},
+    }
+    got = enrich_mutation_record(m_hybrid_dupc, repeat_dict=rd)
+    assert got["confidence_tier"] == NomenclatureRecord.TIER_A
+
+    m_discordant = {**m_hybrid_dupc, "read_support": {"status": "discordant", "n": 40}}
+    assert enrich_mutation_record(m_discordant, repeat_dict=rd)["confidence_tier"] == (
+        NomenclatureRecord.TIER_B
+    )
+
+    m_c_dupa = {
+        "repeat_index": 18,
+        "closest_type": "C",
+        "mutation_name": "dupA",
+        "frameshift": True,
+        "vcf_support": False,
+        "read_support": {"status": "supported", "n": 100},
+    }
+    got_dupa = enrich_mutation_record(m_c_dupa, repeat_dict=rd)
+    assert got_dupa["canonical_name"] == "60dupA"
+    assert got_dupa["repeat_form"] == "59A[2]>59A[3]"
+    assert got_dupa["confidence_tier"] == NomenclatureRecord.TIER_A
+
+    for mut_name, parent, expected_canon in (
+        ("ins16bp", "C", "42_57dupGGGCTCCACCGCCCCC"),
+        ("insG_pos54", "bJ", "54_55insG"),
+        ("insA_pos54", "aH", "54_55insA"),
+        ("del18_31", "X", "22_35delCCGGACACCAGGCC"),
+    ):
+        rec = enrich_mutation_record(
+            {
+                "repeat_index": 10,
+                "closest_type": parent,
+                "mutation_name": mut_name,
+                "frameshift": True,
+                "read_support": {"status": "supported", "n": 50},
+            },
+            repeat_dict=rd,
+        )
+        assert rec["canonical_name"] == expected_canon
+        assert rec["is_known_variant"] is True
+        assert rec["confidence_tier"] == NomenclatureRecord.TIER_A
+        assert "10.1681/ASN.0000001103" in str(rec["literature_citation"])
+
+    # classify_event honours explicit unit_sequence rather than hardcoding CANONICAL_UNIT (X).
+    assert classify_event(58, 57, "GGGCTCCACCGCCCCC", unit_sequence=rd.repeats["C"]) == (
+        "duplication"
+    )

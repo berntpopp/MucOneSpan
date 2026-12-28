@@ -115,7 +115,6 @@ UNIT_COLORS = {
     "after": "180,83,9",
     "mutation": "185,28,28",
 }
-VARIANT_PREFIX = "?"
 MUTATED_SUFFIX = "m"
 
 
@@ -139,13 +138,13 @@ def unit_category(label: str, rd: RepeatDictionary) -> str:
     """Report legend category of one structure token (as the report's repeat map)."""
     if ":" in label or label.endswith(MUTATED_SUFFIX):
         return "mutation"
-    if label.startswith(VARIANT_PREFIX):
-        return "variant"
     if label in rd.pre_repeat_ids:
         return "pre"
     if label in rd.after_repeat_ids:
         return "after"
-    return "canonical"
+    if label == rd.canonical_repeat:
+        return "canonical"
+    return "variant"
 
 
 @dataclass(frozen=True)
@@ -164,7 +163,10 @@ def display_allele(
     contig = f"{REFERENCE_PREFIX}{allele}"
     by_index: dict[int, list[dict[str, Any]]] = {}
     for mutation in classification.get("mutations_detected", []):
-        by_index.setdefault(mutation["repeat_index"], []).append(mutation)
+        repeat_idx = mutation.get("repeat_index")
+        if repeat_idx is None:
+            continue
+        by_index.setdefault(repeat_idx, []).append(mutation)
     units = sorted(classification.get("repeats", []), key=lambda r: r["start"])
     missing = set(by_index) - {r["index"] for r in units}
     if missing:
@@ -188,13 +190,33 @@ def display_allele(
             length += len(observed)
             unit_features.append(UnitFeature(unit_start, length, label, unit_category(label, rd)))
             continue
-        parent = rd.repeats[mutations[0]["closest_type"]]
+        parent_key = next(
+            (
+                m.get("closest_type")
+                for m in mutations
+                if isinstance(m.get("closest_type"), str) and m["closest_type"] in rd.repeats
+            ),
+            None,
+        )
+        parent = rd.repeats[parent_key] if parent_key is not None else None
+        if parent is None:
+            parts.append(observed)
+            length += len(observed)
+            unit_features.append(UnitFeature(unit_start, length, label, "mutation"))
+            continue
         for mutation in mutations:
+            mut_closest = mutation.get("closest_type")
+            ref_unit = (
+                rd.repeats[mut_closest]
+                if isinstance(mut_closest, str) and mut_closest in rd.repeats
+                else parent
+            )
             differences = mutation.get("differences")
             if differences is None:
-                differences = characterize_differences(parent, observed)
-            lo, hi, site = variant_site(differences, parent)
-            name = f"{allele}:repeat_{unit['index']}:{mutation['closest_type']}:"
+                differences = characterize_differences(ref_unit, observed)
+            lo, hi, site = variant_site(differences, ref_unit)
+            closest_label = mut_closest if isinstance(mut_closest, str) else parent_key
+            name = f"{allele}:repeat_{unit['index']}:{closest_label}:"
             features.append(
                 MutationFeature(
                     contig,
@@ -260,6 +282,7 @@ def write_igv_inputs(
     directory.mkdir(parents=True, exist_ok=True)
     left_bp, right_bp = flanks
     left, right = rd.flanking_left[-left_bp:] if left_bp else "", rd.flanking_right[:right_bp]
+    offset = len(left)
     vntr = parse_region(rd.vntr_region)
     fasta_parts: list[str] = []
     loci: list[str] = []
@@ -274,15 +297,15 @@ def write_igv_inputs(
         sequence = left + shown.sequence + right
         fasta_parts.append(f">{contig}\n{sequence}\n")
         lengths[contig] = len(sequence)
-        end = left_bp + len(shown.sequence)
-        loci.append(f"{contig}\t{left_bp}\t{end}\t{ALLELE_LOCUS_SUFFIX}_{allele}\n")
-        for feature in (_shifted(f, left_bp) for f in shown.mutations):
+        end = offset + len(shown.sequence)
+        loci.append(f"{contig}\t{offset}\t{end}\t{ALLELE_LOCUS_SUFFIX}_{allele}\n")
+        for feature in (_shifted(f, offset) for f in shown.mutations):
             loci.append(feature.locus_line())
             mutations.append(feature.bed_line())
             names.append(feature.name)
-        units.extend(u.bed_line(contig, left_bp, i + 1) for i, u in enumerate(shown.units))
+        units.extend(u.bed_line(contig, offset, i + 1) for i, u in enumerate(shown.units))
         if gene is not None:
-            genes.append(gene_bed_line(gene, vntr, left_bp, len(shown.sequence), contig))
+            genes.append(gene_bed_line(gene, vntr, offset, len(shown.sequence), contig))
     fasta = directory / "igv_reference.fa"
     fasta.write_text("".join(fasta_parts), encoding="utf-8")
     # itemRgb="On" makes IGV Desktop (and igv.js) colour the units by category.

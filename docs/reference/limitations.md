@@ -52,9 +52,9 @@ Clair3 has reduced sensitivity for detecting 1bp insertions within very long tan
 - `sample_dupc_100_120`: dupC mutation in 100-repeat allele not detected
 - `sample_long_120_140`: mutations in 120+ repeat alleles not detected
 
-### Haploid allele-fraction rule without a depth floor
+### Haploid allele-fraction rule minimum informative depth (#70)
 
-The AD-fraction haploid rule (`calling.haploid_alt_fraction`/`haploid_ref_fraction`) has no minimum informative depth yet, so a genotype on very few allele-specific reads can still be set to ALT or REF (tracked in #70).
+The AD-fraction haploid rule (`calling.haploid_alt_fraction`/`haploid_ref_fraction`) now enforces `calling.haploid_min_informative_ad` (default `3`, integer >=1) and rejects negative `FORMAT/AD` entries as uninformative. When an unphased single-allele call has total informative `AD < haploid_min_informative_ad`, `filter_vcf` rewrites `GT` to `./.` and sets `FILTER=LowSupport` instead of emitting a `PASS` haploid call on very few reads.
 
 ### Boundary Repeat Mutations
 
@@ -136,6 +136,23 @@ both `leg_ont` and `leg200_ont` (`dev-clean-ont_amplicon_r10-0016`). In all
 three cases both alleles are stage-concordant, so the v0.16.1 gate has no
 discordant pileup evidence to act on; these are not caller-stage discordance
 failures and are listed here as open, unresolved false negatives.
+
+### Equal-length ONT `dupC` on the deprecated ladder engine (#79)
+
+When both alleles share the same repeat count (`same_length`), the deprecated
+`--engine ladder` path aligns all reads onto one merged ladder contig and runs
+Clair3 in diploid mode (`haploid_majority` does not apply to the unphased
+cluster). Because ONT reads carry elevated homopolymer deletion and stutter noise
+across the `C7` tract where `dupC` (`C7 -> C8`) arises, Clair3 often assigns low
+allele fraction or low QUAL to a heterozygous `dupC` insertion or misses it
+altogether; even when called as `0/1`, a single heterozygous `dupC` locus has no
+second linked heterozygous site for experimental read phasing (`calling.read_phase`)
+and stays unresolved (`heterozygous_genotype_unresolved`), yielding a missed call
+or `INCONCLUSIVE` instead of `PATHOGENIC`. In accordance with the v0.18
+deprecation contract, `--engine ladder` retains its existing calling behavior
+unchanged; use the default `--engine hybrid`, which splits equal-length `dupC`
+heterozygotes directly from spanning reads using its stutter-aware single-event
+gate and read-level support.
 
 ## Evidence status and reference fill
 
@@ -544,12 +561,13 @@ the automated test suite.
   - A site whose change is the site-table signature of a dictionary template
     is never dropped. The signatures come from running every
     template (insertions, deletions, delete-inserts) in each allowed unit
-    through the site table: dupC lengthens the C7 run (C7 -> C8); insG,
-    insG_pos54, insG_pos58 and delinsAT place a non-C base inside it, which
+    through the site table: dupC lengthens the C7 run (C7 -> C8); insG
+    (covering both X and B contexts, formerly also listed as insG_pos58),
+    insG_pos54 and delinsAT place a non-C base inside it, which
     the table sees only as a shorter run (C7 -> C6, C5, C4); the deletions
     shorten C3/C4 runs; dupA adds an insertion slot. A synthetic dupC minority
     carried only by low-quality reads was otherwise explained away and
-    reported NEGATIVE. Column changes are not signatures. insG_pos54 in unit J
+    reported NEGATIVE. Column changes are not signatures. insG_pos54 in unit bJ
     changed no site of the table in earlier versions (its G lands in the insertion
     slot right before a C run, which was not recorded; see "Insertions next to
     a homopolymer run" below). The signatures do not depend on position or

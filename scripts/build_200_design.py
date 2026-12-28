@@ -217,12 +217,12 @@ def build_100_designs() -> list[dict[str, Any]]:
         d_id += 1
 
     # Dev: Typical Heterozygous Gaps & Named Mutations Coverage (8 designs)
-    # Covering insC_pos23, insG_pos58, insG_pos54, insA_pos54, ins25bp, etc.
+    # Covering insC_pos23, insG, insG_pos54, insA_pos54, ins25bp, etc.
     typ_dev = [
         ("mut_typ_insc_pos23_60_80_h1", [60, 80], "insC_pos23", [1, 25], 200),
         ("mut_typ_insc_pos23_60_80_h2", [60, 80], "insC_pos23", [2, 35], 200),
-        ("mut_typ_insg_pos58_50_70_h1", [50, 70], "insG_pos58", [1, 20], 200),
-        ("mut_typ_insg_pos58_50_70_h2", [50, 70], "insG_pos58", [2, 30], 200),
+        ("mut_typ_insg_50_70_h1", [50, 70], "insG", [1, 20], 200),
+        ("mut_typ_insg_50_70_h2", [50, 70], "insG", [2, 30], 200),
         ("mut_typ_insg_pos54_60_80_h1", [60, 80], "insG_pos54", [1, 25], 200),
         ("mut_typ_insg_pos54_60_80_h2", [60, 80], "insG_pos54", [2, 40], 200),
         ("mut_typ_insa_pos54_40_60_h1", [40, 60], "insA_pos54", [1, 15], 200),

@@ -395,3 +395,51 @@ def test_unconfirmed_single_site_allele_is_ambiguous(tmp_path):
     summary["alleles"]["p"]["phase_status"] = "unresolved_single_site"
     path.write_text(json.dumps(summary))
     assert load_observation(tmp_path).status == "ambiguous_reconstruction"
+
+
+def test_phased_single_event_is_accepted_as_completed(tmp_path):
+    write_valid_artifacts(tmp_path)
+    path = tmp_path / "summary.json"
+    summary = json.loads(path.read_text())
+    summary["alleles"]["p"].update(
+        phase_status="phased_single_event",
+        reconstruction_status="complete_segmentation",
+    )
+    summary["classifications"]["p"]["reconstruction_status"] = "complete_segmentation"
+    path.write_text(json.dumps(summary))
+    assert load_observation(tmp_path, {"exit_code": 0}).status == "completed"
+
+
+def test_resolved_hybrid_homozygote_is_completed_without_breaking_unresolved_alias(tmp_path):
+    write_valid_artifacts(tmp_path)
+    path = tmp_path / "summary.json"
+    summary = json.loads(path.read_text())
+    summary["alleles"]["homozygous"] = True
+    summary["alleles"]["p"].update(
+        phase_status="no_informative_heterozygosity",
+        reconstruction_status="complete_segmentation",
+    )
+    summary["alleles"]["alias"] = {
+        **summary["alleles"]["p"],
+        "candidate_duplicate_of": "p",
+        "reconstruction_status": "not_separately_resolved",
+        "independent_haplotype_evidence": True,
+    }
+    path.write_text(json.dumps(summary))
+    obs = load_observation(tmp_path, {"exit_code": 0})
+    assert obs.status == "completed"
+    assert not any(w.startswith("unresolved_allele_alias:") for w in obs.warnings)
+
+    # Without independent_haplotype_evidence=True, stays ambiguous_reconstruction.
+    summary["alleles"]["alias"]["independent_haplotype_evidence"] = False
+    path.write_text(json.dumps(summary))
+    obs_unproven = load_observation(tmp_path, {"exit_code": 0})
+    assert obs_unproven.status == "ambiguous_reconstruction"
+
+
+@pytest.mark.parametrize("suffix", [".BAM", ".FASTQ", ".FASTQ.GZ", ".FQ.GZ"])
+def test_discover_input_is_case_insensitive(tmp_path, suffix):
+    p = tmp_path / f"READS{suffix}"
+    p.touch()
+    assert discover_input(tmp_path) == p
+    assert discover_input(tmp_path, p.name) == p

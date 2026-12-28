@@ -74,6 +74,9 @@ def apply_mutation(sequence: str, changes: list[dict]) -> str:
             end_idx = change["end"] - 1
             del result[start + 1 : end_idx]
             result[start + 1 : start + 1] = list(change["sequence"])
+        elif change["type"] == "replace":
+            end = change["end"]  # 1-based inclusive end == 0-based exclusive end
+            result[start:end] = list(change["sequence"])
     return "".join(result)
 
 
@@ -118,7 +121,7 @@ def load_repeat_dictionary(path: Path | None = None) -> RepeatDictionary:
     data = json.loads(resolved.read_text(encoding="utf-8"))
 
     mutations_raw = data.get("mutations", {})
-    # Filter to real mutations only (exclude any with type=synthetic)
+    # Exclude synthetic-only test fixtures; keep real pathogenic and benign_inframe templates.
     mutations = {k: v for k, v in mutations_raw.items() if v.get("type", "real") != "synthetic"}
     mutated_seqs = _precompute_mutated_sequences(data["repeats"], mutations)
 

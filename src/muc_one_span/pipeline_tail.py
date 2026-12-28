@@ -99,8 +99,11 @@ def finish_run(
     structures = {k: v["structure"] for k, v in all_results.items()}
     (out / "repeats.txt").write_text("\n".join(f"{k}: {v}" for k, v in structures.items()) + "\n")
 
+    from muc_one_span.muc1_fs import summarize_summary_muc1_fs
+    from muc_one_span.subclonal_qc import extract_subclonal_qc
+
     # Summary
-    summary = {
+    summary: dict[str, Any] = {
         "run_status": {"status": "analysis_completed"},
         "alleles": alleles_result,
         "classifications": {
@@ -112,6 +115,7 @@ def finish_run(
                 "classification_coverage": v.get("classification_coverage"),
                 "vcf_projection": v.get("vcf_projection"),
                 "confidence_semantics": "heuristic_dictionary_fit_not_probability",
+                **({"muc1_fs": v["muc1_fs"]} if v.get("muc1_fs") is not None else {}),
             }
             for k, v in all_results.items()
         },
@@ -122,6 +126,12 @@ def finish_run(
         "ignored_options": list(configuration_record.get("ignored_options", [])),
         **(extra_summary or {}),
     }
+    muc1_fs_summary = summarize_summary_muc1_fs(summary)
+    if muc1_fs_summary is not None:
+        summary["muc1_fs_summary"] = muc1_fs_summary
+    subclonal_qc = extract_subclonal_qc(summary)
+    if subclonal_qc is not None:
+        summary["subclonal_qc"] = subclonal_qc
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
     effective_igv = settings.run.report_igv
@@ -152,6 +162,7 @@ def finish_run(
             igv_window=window,
             igv_preferred_rows=preferred,
             execution_status={"status": "analysis_completed"},
+            repeat_dict=rd,
         )
         click.echo(f"Report: {report_path}")
 

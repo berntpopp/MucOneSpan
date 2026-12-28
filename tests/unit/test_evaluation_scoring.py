@@ -290,3 +290,218 @@ def test_ambiguous_positive_is_not_removed_from_specificity_denominator():
     assert totals["normal_specificity"] == {"numerator": 1, "denominator": 2, "value": 0.5}
     assert totals["normal_confident_negative_rate"]["denominator"] == 3
     assert totals["normal_unresolved_negative_count"] == 1
+
+
+def test_continuous_muc1_fs_and_wt_length_metrics_and_stratum_concordance():
+    def _fs(pos: int, aa: int, units: int, produces: bool = True) -> dict:
+        return {
+            "produces_muc1_fs": produces,
+            "reading_frame_shift": "+1_mod3" if produces else "in_frame",
+            "frameshift_repeat_index": pos if produces else None,
+            "muc1_fs_translated_aa": aa if produces else 0,
+            "total_vntr_units": units,
+        }
+
+    # Sample 1: exact pos, +20aa error (both >780aa), WT allele exact length (0 err)
+    t1_mut = TruthHaplotype(
+        "h1", "ACGT", ("X",) * 60, (Event(20, "X", "dupC", True, True),), _fs(20, 831, 60)
+    )
+    t1_wt = TruthHaplotype("h2", "TTTT", ("X",) * 45, (), _fs(0, 0, 45, produces=False))
+    p1_mut = PredictedAllele(
+        "p1",
+        "ACGT",
+        ("X",) * 60,
+        60,
+        51,
+        (Event(20, "X", "dupC", True, True),),
+        muc1_fs=_fs(20, 851, 60),
+    )
+    p1_wt = PredictedAllele(
+        "p2", "TTTT", ("X",) * 45, 45, 36, (), muc1_fs=_fs(0, 0, 45, produces=False)
+    )
+    s1 = evaluate([t1_mut, t1_wt], [p1_mut, p1_wt])
+    assert s1["muc1_fs_metrics"]["frameshift_pos_errors_units"] == [0]
+    assert s1["muc1_fs_metrics"]["muc1_fs_aa_errors"] == [20]
+    assert s1["muc1_fs_metrics"]["wt_allele_length_errors_units"] == [0]
+    assert s1["muc1_fs_metrics"]["exploratory_stratum_780_concordant"] == 1
+
+    # Sample 2: +2u pos error, -50aa error crossing 780aa boundary (790 -> 740), WT off by +1u
+    t2_mut = TruthHaplotype(
+        "h1", "GGGG", ("X",) * 58, (Event(20, "X", "dupC", True, True),), _fs(20, 790, 58)
+    )
+    t2_wt = TruthHaplotype("h2", "CCCC", ("X",) * 50, (), _fs(0, 0, 50, produces=False))
+    p2_mut = PredictedAllele(
+        "p1",
+        "GGGG",
+        ("X",) * 58,
+        58,
+        49,
+        (Event(22, "X", "dupC", True, True),),
+        muc1_fs=_fs(22, 740, 58),
+    )
+    p2_wt = PredictedAllele(
+        "p2", "CCCC", ("X",) * 51, 51, 42, (), muc1_fs=_fs(0, 0, 51, produces=False)
+    )
+    s2 = evaluate([t2_mut, t2_wt], [p2_mut, p2_wt])
+    assert s2["muc1_fs_metrics"]["frameshift_pos_errors_units"] == [2]
+    assert s2["muc1_fs_metrics"]["muc1_fs_aa_errors"] == [-50]
+    assert s2["muc1_fs_metrics"]["wt_allele_length_errors_units"] == [1]
+    assert s2["muc1_fs_metrics"]["exploratory_stratum_780_concordant"] == 0
+
+    # Sample 3: missed carrier (no-call) still counts in exploratory_stratum_780_concordance denominator
+    s3 = evaluate([t1_mut, t1_wt], [], status="execution_failed")
+
+    totals = aggregate([s1, s2, s3])["totals"]["muc1_fs"]
+    assert totals["exploratory_research_use_only"] is True
+    assert totals["frameshift_pos_error_units"]["n"] == 2
+    assert totals["frameshift_pos_error_units"]["mae"] == 1.0
+    assert totals["frameshift_pos_error_units"]["max"] == 2
+    assert totals["frameshift_pos_error_units"]["exact_rate"]["value"] == 0.5
+    assert totals["muc1_fs_aa_error"]["n"] == 2
+    assert totals["muc1_fs_aa_error"]["mae"] == 35.0
+    assert totals["muc1_fs_aa_error"]["max"] == 50
+    assert totals["muc1_fs_aa_error"]["within_20aa"]["value"] == 0.5
+    assert totals["muc1_fs_aa_error"]["within_40aa"]["value"] == 0.5
+    assert totals["muc1_fs_aa_error"]["within_100aa"]["value"] == 1.0
+    assert totals["exploratory_stratum_780_concordance"] == {
+        "numerator": 1,
+        "denominator": 3,
+        "value": 1 / 3,
+    }
+    assert totals["exploratory_stratum_780_called_concordance"] == {
+        "numerator": 1,
+        "denominator": 2,
+        "value": 0.5,
+    }
+    assert totals["wt_allele_length_error_units"]["n"] == 2
+    assert totals["wt_allele_length_error_units"]["mae"] == 0.5
+    assert totals["wt_allele_length_error_units"]["max"] == 1
+    assert totals["wt_allele_length_error_units"]["within_1_unit_rate"]["value"] == 1.0
+
+    # Non-MUC1-fs (-1/+2) event is never marked supported
+    minus1 = Event(
+        20,
+        "X",
+        "del1",
+        frameshift=True,
+        template_match=True,
+        read_support_status="supported",
+        reading_frame_shift="+2_mod3",
+        produces_muc1_fs=False,
+    )
+    assert not minus1.supported
+    empty_muc1_fs = aggregate([])["totals"]["muc1_fs"]
+    assert empty_muc1_fs["frameshift_pos_error_units"]["mae"] is None
+    assert empty_muc1_fs["muc1_fs_aa_error"]["mae"] is None
+    assert empty_muc1_fs["exploratory_stratum_780_concordance"]["value"] is None
+
+
+def test_benign_inframe_and_plus2_truth_controls_do_not_penalize_supported_metrics():
+    from dataclasses import replace
+
+    benign_truth = Event(
+        18,
+        "X",
+        "insCCC_benign",
+        frameshift=False,
+        template_match=True,
+        reading_frame_shift="in_frame",
+        produces_muc1_fs=False,
+        mutation_type="benign_inframe",
+    )
+    benign_pred = replace(benign_truth, read_support_status="supported")
+    assert not benign_pred.supported
+
+    plus2_truth = Event(
+        18,
+        "X",
+        "delC_minus1_hp",
+        frameshift=True,
+        template_match=True,
+        reading_frame_shift="+2_mod3",
+        produces_muc1_fs=False,
+        mutation_type="real",
+    )
+    plus2_pred = replace(plus2_truth, read_support_status="supported")
+    assert not plus2_pred.supported
+
+    dupc_truth = Event(
+        18,
+        "X",
+        "dupC",
+        frameshift=True,
+        template_match=True,
+        reading_frame_shift="+1_mod3",
+        produces_muc1_fs=True,
+        mutation_type="real",
+    )
+    dupc_pred = replace(dupc_truth, read_support_status="supported")
+    assert dupc_pred.supported
+
+    s_benign = evaluate(
+        [hap("h1", "A", [benign_truth])],
+        [
+            replace(
+                pred("p1", "A", [benign_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    assert s_benign["mutation_positive_truth"] is False
+    assert s_benign["pathogenic_truth_events"] == 0
+    assert s_benign["metrics"]["event_tp"] == {"min": 1, "max": 1}
+    assert s_benign["metrics"]["supported_event_fn"] == {"min": 0, "max": 0}
+    assert s_benign["supported_normal_true_negative"] is True
+    assert s_benign["supported_normal_false_positive"] is False
+
+    s_plus2 = evaluate(
+        [hap("h1", "A", [plus2_truth])],
+        [
+            replace(
+                pred("p1", "A", [plus2_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    assert s_plus2["mutation_positive_truth"] is False
+    assert s_plus2["metrics"]["supported_event_fn"] == {"min": 0, "max": 0}
+
+    s_dupc = evaluate(
+        [hap("h1", "A", [dupc_truth])],
+        [
+            replace(
+                pred("p1", "A", [dupc_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    totals = aggregate([s_benign, s_plus2, s_dupc])["totals"]
+    assert totals["pathogenic_truth_events"] == 1
+    assert totals["supported_event_recall"] == {"numerator": 1, "denominator": 1, "value": 1.0}
+    assert totals["supported_sample_alarm_sensitivity"] == {
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0,
+    }
+    assert totals["supported_normal_specificity"] == {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0,
+    }
+
+    # A false pathogenic call on a benign_inframe control MUST be scored as a supported FP.
+    s_fp = evaluate(
+        [hap("h1", "A", [benign_truth])],
+        [
+            replace(
+                pred("p1", "A", [dupc_pred]),
+                sequence_source="p1",
+                independent_haplotype_evidence=True,
+            )
+        ],
+    )
+    assert s_fp["metrics"]["supported_event_fp"] == {"min": 1, "max": 1}
+    assert s_fp["supported_normal_false_positive"] is True

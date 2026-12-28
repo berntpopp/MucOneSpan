@@ -190,7 +190,9 @@ def test_a_quality_enabled_split_never_resolves_the_selection(tmp_path: Path, se
 
 
 @pytest.mark.safety_sweep
-@pytest.mark.parametrize("seed", SEEDS[:1])
+# Seed 3 keeps the C/X run site above the candidate floor under canonical read sorting
+# at the full 1000-read sample so the quality-enabled split path is exercised at defaults.
+@pytest.mark.parametrize("seed", (3,))
 def test_a_quality_enabled_split_never_resolves_the_selection_at_the_defaults(
     tmp_path: Path, seed: int
 ) -> None:

@@ -147,6 +147,16 @@ class AlleleSelectionSettings:
                 "read_length_split_min_delta_bp"
             )
 
+    def validate_repeat_length(self, repeat_length_bp: int) -> None:
+        """Require split tolerance to stay strictly below half a repeat unit."""
+        _integer("repeat_length_bp", repeat_length_bp, 1)
+        if 2 * self.read_length_split_unit_tolerance_bp >= repeat_length_bp:
+            raise ValueError(
+                f"allele_selection.read_length_split_unit_tolerance_bp="
+                f"{self.read_length_split_unit_tolerance_bp} must be below half the "
+                f"repeat unit length ({repeat_length_bp} bp)"
+            )
+
 
 _LADDER_INTEGER_MINIMUMS = (
     ("refinement_min_supported_records", 1),
@@ -154,7 +164,7 @@ _LADDER_INTEGER_MINIMUMS = (
     ("valley_min_canonical_repeats", 1),
     ("minority_min_alignment_records", 1),
     ("dominance_close_candidate_repeats", 1),
-    ("dominance_zero_primary_extra_reads", 1),
+    ("dominance_zero_primary_extra_reads", 0),
     ("read_length_split_min_reads", 1),
     ("read_length_split_bin_bp", 1),
     ("read_length_split_min_delta_bp", 1),
@@ -268,6 +278,7 @@ class CallingSettings:
     haploid_ref_fraction: float = 0.2
     stage_discordance_min_af: float = 0.5
     stage_discordance_min_depth: int = 10
+    haploid_min_informative_ad: int = 3
 
     def __post_init__(self) -> None:
         _string("calling.sample_name", self.sample_name)
@@ -289,6 +300,7 @@ class CallingSettings:
         if self.stage_discordance_min_af == 0:
             raise ValueError("calling.stage_discordance_min_af must be > 0")
         _integer("calling.stage_discordance_min_depth", self.stage_discordance_min_depth, 1)
+        _integer("calling.haploid_min_informative_ad", self.haploid_min_informative_ad, 1)
 
 
 @dataclass(frozen=True)

@@ -29,17 +29,45 @@ def net_length_change(definition: dict[str, Any]) -> int:
 
 
 def truth_class(truth: TruthSample, rd: RepeatDictionary) -> str:
-    """Classify simulated truth as ``pathogenic``, ``benign``, or ``normal``.
+    """Classify simulated truth as ``pathogenic``, ``non_muc1_fs_frameshift``, ``benign``, or ``normal``.
 
-    An event is pathogenic when its net length change (``net_length_change``) is not
-    divisible by 3 (frameshift). Truth is pathogenic if any event is, benign if only
-    in-frame events exist, and normal when there are no events.
+    Only canonical ``+1 mod 3`` MUC1-fs-producing frameshifts are ``pathogenic``;
+    ``-1/+2 mod 3`` frameshifts and premature-stop-truncated alleles classify as
+    ``non_muc1_fs_frameshift``; in-frame indels classify as ``benign``.
     """
-    names = [event.name for hap in truth.haplotypes for event in hap.events if event.name]
-    if not names:
+    has_events = any(hap.events for hap in truth.haplotypes)
+    if not has_events:
         return "normal"
-    frameshifts = [net_length_change(rd.mutations[name]) % 3 != 0 for name in names]
-    return "pathogenic" if any(frameshifts) else "benign"
+    hap_classes: list[str] = []
+    for hap in truth.haplotypes:
+        if not hap.events:
+            continue
+        if hap.muc1_fs is not None:
+            if hap.muc1_fs.get("produces_muc1_fs") is True:
+                hap_classes.append("pathogenic")
+            elif (
+                hap.muc1_fs.get("reading_frame_shift") == "+2_mod3"
+                or hap.muc1_fs.get("premature_stop_before_canonical_ptc") is True
+            ):
+                hap_classes.append("non_muc1_fs_frameshift")
+            else:
+                hap_classes.append("benign")
+            continue
+        for event in hap.events:
+            if not event.name:
+                continue
+            rem = net_length_change(rd.mutations[event.name]) % 3
+            if rem == 1:
+                hap_classes.append("pathogenic")
+            elif rem == 2:
+                hap_classes.append("non_muc1_fs_frameshift")
+            else:
+                hap_classes.append("benign")
+    if "pathogenic" in hap_classes:
+        return "pathogenic"
+    if "non_muc1_fs_frameshift" in hap_classes:
+        return "non_muc1_fs_frameshift"
+    return "benign"
 
 
 def predicted_clinical(result_dir: Path) -> dict[str, Any]:
@@ -85,6 +113,11 @@ def confusion(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     critical_false_negative = 0
     false_positive_normal = 0
     false_positive_benign = 0
+    false_positive_non_muc1_fs = 0
+    benign_total = 0
+    benign_true_negative = 0
+    benign_inconclusive = 0
+    non_muc1_fs_total = 0
     for row in rows:
         clinical = row["clinical"]
         truth, decision = clinical["truth"], clinical["decision"]
@@ -93,15 +126,36 @@ def confusion(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             inconclusive += 1
         if truth == "pathogenic" and decision in _FALSE_NEGATIVE_DECISIONS:
             critical_false_negative += 1
+        if truth == "benign":
+            benign_total += 1
+            if decision == "NO_PATHOGENIC_VARIANT_DETECTED":
+                benign_true_negative += 1
+            elif decision == "INCONCLUSIVE":
+                benign_inconclusive += 1
+        if truth == "non_muc1_fs_frameshift":
+            non_muc1_fs_total += 1
         if decision == "PATHOGENIC":
             if truth == "normal":
                 false_positive_normal += 1
             elif truth == "benign":
                 false_positive_benign += 1
+            elif truth == "non_muc1_fs_frameshift":
+                false_positive_non_muc1_fs += 1
     return {
         "matrix": {key: dict(counts) for key, counts in matrix.items()},
         "critical_false_negative": critical_false_negative,
         "false_positive_normal": false_positive_normal,
         "false_positive_benign": false_positive_benign,
+        "false_positive_non_muc1_fs": false_positive_non_muc1_fs,
+        "benign_true_negative": benign_true_negative,
+        "benign_inconclusive": benign_inconclusive,
+        "benign_specificity": (
+            (benign_total - false_positive_benign) / benign_total if benign_total else None
+        ),
+        "non_muc1_fs_rejection_rate": (
+            (non_muc1_fs_total - false_positive_non_muc1_fs) / non_muc1_fs_total
+            if non_muc1_fs_total
+            else None
+        ),
         "inconclusive_rate": inconclusive / len(rows) if rows else None,
     }

@@ -284,3 +284,98 @@ def test_homopolymer_vote_ignores_reads_that_interrupt_a_merged_draft_run() -> N
     assert voted == draft and changes == 0
     polished, _info = polish(draft, reads, **POLISH)
     assert polished == truth
+
+
+def test_homopolymer_vote_exact_half_tie_preserves_current_length() -> None:
+    """A 50/50 split of C7 and C8 reads (median 7.5) must not bias upward to C8."""
+    c7 = "GATTACA" + "C" * 7 + "GATTACA"
+    c8 = "GATTACA" + "C" * 8 + "GATTACA"
+    reads = [c7] * 4 + [c8] * 4
+    voted_c7, changes_c7 = homopolymer_vote(c7, reads, min_len=4)
+    assert voted_c7 == c7 and changes_c7 == 0
+    voted_c8, changes_c8 = homopolymer_vote(c8, reads, min_len=4)
+    assert voted_c8 == c8 and changes_c8 == 0
+
+
+def test_polish_with_concordance_matches_polish_and_consensus_concordance() -> None:
+    from muc_one_span.hybrid.polish import polish_with_concordance
+
+    members = _members(DUPC_ALLELE, 20, 21)
+    seqs = [m.seq for m in members]
+    cons1, info1 = polish(DUPC_ALLELE, seqs, **POLISH)
+    conc1 = consensus_concordance(cons1, seqs, None)
+    cons2, info2, conc2 = polish_with_concordance(DUPC_ALLELE, seqs, **POLISH)
+    assert cons2 == cons1 and info2 == info1 and conc2 == pytest.approx(conc1)
+
+
+def test_homopolymer_vote_strand_aware_recovers_long_c_run_under_asymmetric_stutter() -> None:
+    """Under + strand deletion bias on C runs, strand-aware voting selects cleaner '-' median."""
+    # Consensus has 3 peer C7 runs and 1 target run drafted as C10 (true C11).
+    base_cons = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 10 + "GATAC"
+    )
+    expected = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 11 + "GATAC"
+    )
+
+    def _make(c1: int, c2: int, c3: int, target: int) -> str:
+        return (
+            "GATAC"
+            + "C" * c1
+            + "GTTAC"
+            + "C" * c2
+            + "GTTAC"
+            + "C" * c3
+            + "GTTAC"
+            + "C" * target
+            + "GATAC"
+        )
+
+    # '+' strand: heavy deletion stutter on C7 (only ~40% exact) and under-calls C11 -> C10 (n=20).
+    plus_reads = [_make(6, 7, 5, 10)] * 8 + [_make(7, 6, 6, 9)] * 6 + [_make(5, 5, 7, 10)] * 6
+    # '-' strand: clean on C7 (95% exact) and median C11 on target (n=20).
+    minus_reads = [_make(7, 7, 7, 11)] * 12 + [_make(7, 7, 7, 10)] * 6 + [_make(7, 7, 6, 12)] * 2
+    reads = plus_reads + minus_reads
+    strands = ["+"] * len(plus_reads) + ["-"] * len(minus_reads)
+
+    # Pooled vote without strands under-calls to C10 (26 reads <= 10 vs 14 reads >= 11).
+    pooled, _ = homopolymer_vote(base_cons, reads, min_len=4)
+    assert pooled == base_cons
+
+    # Strand-aware vote identifies '-' as cleaner across peer C7 runs and recovers exact C11.
+    aware, changes = homopolymer_vote(base_cons, reads, min_len=4, full_strands=strands)
+    assert aware == expected and changes == 1
+
+
+def test_homopolymer_vote_strand_aware_50_50_tie_breaks_toward_pooled_not_draft() -> None:
+    """Under skewed strand depth (100 '+' C7 vs 10 '-' tied 5 C7 / 5 C8), a stale C8 draft
+    must not win the '-' 5/5 tie over pooled=7."""
+    draft_c8 = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 8 + "GATAC"
+    )
+    true_c7 = (
+        "GATAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GTTAC" + "C" * 7 + "GATAC"
+    )
+
+    def _make(c1: int, c2: int, c3: int, target: int) -> str:
+        return (
+            "GATAC"
+            + "C" * c1
+            + "GTTAC"
+            + "C" * c2
+            + "GTTAC"
+            + "C" * c3
+            + "GTTAC"
+            + "C" * target
+            + "GATAC"
+        )
+
+    # '+' strand: 100 reads all C7 on target, noisy (~50% exact) on peer C7 runs.
+    plus_reads = [_make(6, 7, 5, 7)] * 50 + [_make(7, 6, 6, 7)] * 50
+    # '-' strand: 10 reads, 100% pure on peer C7 runs, exact 5/5 tie between C7 and C8 on target.
+    minus_reads = [_make(7, 7, 7, 7)] * 5 + [_make(7, 7, 7, 8)] * 5
+    reads = plus_reads + minus_reads
+    strands = ["+"] * len(plus_reads) + ["-"] * len(minus_reads)
+
+    aware, changes = homopolymer_vote(draft_c8, reads, min_len=4, full_strands=strands)
+    assert aware == true_c7 and changes == 1

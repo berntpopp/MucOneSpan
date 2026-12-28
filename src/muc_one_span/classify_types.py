@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from typing import Any, TypedDict
 
 # TypedDicts below document the expected structure of return values.
 # Functions return plain dicts for mypy compatibility; these types are
@@ -30,6 +30,8 @@ class RepeatClassification(TypedDict, total=False):
     differences: list[RepeatDifference]
     classification: str
     frameshift: bool
+    net_indel_bases: int
+    reading_frame_shift: str
     mutation_name: str
     parent_repeat: str
     index: int
@@ -41,15 +43,23 @@ class MutationDetected(TypedDict, total=False):
     repeat_index: int
     closest_type: str
     mutation_name: str
+    mutation_type: str
     template_match: bool
     frameshift: bool
+    net_indel_bases: int
+    reading_frame_shift: str
+    produces_muc1_fs: bool
+    premature_stop_before_canonical_ptc: bool
+    ptc_in_exon2: bool
+    ptc_offset_post_vntr_bp: int | None
+    localization_status: str
     differences: list[RepeatDifference]
     vcf_support: bool
     vcf_qual: float
     boundary: bool
 
 
-class SequenceClassification(TypedDict):
+class SequenceClassification(TypedDict, total=False):
     """Classification result for a full consensus sequence."""
 
     structure: str
@@ -58,3 +68,4 @@ class SequenceClassification(TypedDict):
     cumulative_offset: int
     allele_confidence: float
     exact_match_pct: float
+    muc1_fs: dict[str, Any]

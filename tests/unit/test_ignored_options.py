@@ -43,7 +43,6 @@ HYBRID_UNUSED_FLAGS = {
     "--minimap2-preset",
     "--platform",
     "--min-coverage",
-    "--threads",
     "--mapping-timeout",
     "--reference",
 }
@@ -58,7 +57,7 @@ def test_every_run_option_is_either_used_by_hybrid_or_listed() -> None:
 
     flags = {opt for p in run.params for opt in p.opts if opt.startswith("--")}
     used = {"--input", "--output-dir", "--report", "--report-igv", "--engine", "--assay"}
-    used |= {"--igv-session"}
+    used |= {"--igv-session", "--threads"}
     assert flags - used == HYBRID_UNUSED_FLAGS
 
 
@@ -70,8 +69,9 @@ def test_common_ladder_options_warn_on_a_hybrid_run(tmp_path: Path) -> None:
     result, hybrid = _invoke(tmp_path, *args)
     assert result.exit_code == 0, result.output
     stderr = " ".join(result.stderr.split())
-    for flag in ("--platform", "--min-coverage", "--threads", "--mapping-timeout", "--reference"):
+    for flag in ("--platform", "--min-coverage", "--mapping-timeout", "--reference"):
         assert f"Warning: {flag} {WARNING}" in stderr
+    assert f"Warning: --threads {WARNING}" not in stderr
     hybrid.assert_called_once()
 
 
@@ -114,8 +114,10 @@ def test_default_hybrid_run_ignores_nothing(tmp_path: Path) -> None:
 
 def test_non_default_config_value_is_ignored_but_config_defaults_are_not(tmp_path: Path) -> None:
     # A config file re-applies every run value through Click's default_map; only the
-    # non-default ladder-only value counts, and hybrid-used values (assay) never do.
-    result, _ = _invoke(tmp_path, config={"run": {"min_qual": 20, "assay": "genomic"}})
+    # non-default ladder-only value counts, and hybrid-used values (assay, threads) never do.
+    result, _ = _invoke(
+        tmp_path, config={"run": {"min_qual": 20, "assay": "genomic", "threads": 8}}
+    )
     assert result.exit_code == 0, result.output
     assert f"Warning: --min-qual {WARNING}" in " ".join(result.stderr.split())
     ignored = _record(tmp_path)["ignored_options"]
@@ -146,10 +148,12 @@ def test_report_igv_with_hybrid_runs_and_uses_threads_and_mapping_timeout(
     assert _record(tmp_path)["ignored_options"] == []
 
 
-def test_hybrid_without_igv_still_ignores_threads(tmp_path: Path) -> None:
-    result, _ = _invoke(tmp_path, "--threads", "2")
+def test_hybrid_without_igv_uses_threads_and_does_not_ignore_it(tmp_path: Path) -> None:
+    result, hybrid = _invoke(tmp_path, "--threads", "2")
     assert result.exit_code == 0, result.output
-    assert [r["option"] for r in _record(tmp_path)["ignored_options"]] == ["--threads"]
+    hybrid.assert_called_once()
+    assert "ignored by the hybrid engine" not in result.stderr
+    assert _record(tmp_path)["ignored_options"] == []
 
 
 def _execute(tmp_path: Path, settings: RuntimeSettings, **kwargs: str) -> None:

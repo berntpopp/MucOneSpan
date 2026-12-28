@@ -244,3 +244,107 @@ def test_single_event_floor_below_het_af_min_names_both_keys() -> None:
     with pytest.raises(ValueError, match=r"phase_single_event_min_share.*het_af_min"):
         HybridSettings(het_af_min=0.45)
     assert HybridSettings(het_af_min=0.45, phase_single_event_min_share=0.45).het_af_min == 0.45
+
+
+def test_run_minor_compares_unrounded_bounds_against_in_run_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lower raw CLEAN bound (0.2002) must not overwrite a higher IN_RUN bound (0.2004)."""
+    site = ("run", 10)
+    meta = {site: ("C", 7)}
+    clean = [{site: 7}] * 40 + [{site: 8}] * 10
+    impure = [{} for _ in range(50)]
+    strands = ["+"] * 50
+    s = dataclasses.replace(S, phase_run_minor_scope="all", phase_run_minor_min_share=0.2)
+    in_run_entry = run_minor._entry(site, 7, 6, (10, 50), (0.25, 0.2004), run_minor.IN_RUN)
+    monkeypatch.setattr(run_minor, "_in_run_sites", lambda *a, **kw: {site: (0.2004, in_run_entry)})
+    monkeypatch.setattr(run_minor, "_test", lambda *a, **kw: (0.25, 0.2002))
+    got = run_minor_sites(clean, strands, meta, s, KNOWN, impure=impure)
+    assert len(got) == 1 and got[0]["observation"] == run_minor.IN_RUN
+
+    monkeypatch.setattr(run_minor, "_test", lambda *a, **kw: (0.25, 0.2008))
+    got_better = run_minor_sites(clean, strands, meta, s, KNOWN, impure=impure)
+    assert len(got_better) == 1 and got_better[0]["observation"] == run_minor.CLEAN
+
+
+def test_unmeasured_long_run_beyond_measured_peers_is_not_extrapolated_falsely() -> None:
+    """Pure benign C10 run (> max_measured C7 + 1) suppresses unmodelable shortening stutter
+    without blinding lengthening C10->C11 pathogenic minorities."""
+    peers_c7 = {("run", 10 + i * 60): ("C", 7) for i in range(4)}
+    target = ("run", 300)
+    meta = {**peers_c7, target: ("C", 10)}
+    # 120 reads per strand -> 4 * 120 = 480 >= hp_stutter_min_class_reads (200) for C7 peers.
+    clean = []
+    strands = []
+    for idx in range(240):
+        row = dict.fromkeys(peers_c7, 7)
+        # Pure C10: broad deletion stutter (9: 25%) and modest +1 stutter (11: 5%).
+        row[target] = 10 if idx % 20 < 14 else (9 if idx % 20 < 19 else 11)
+        clean.append(row)
+        strands.append("+" if idx % 2 == 0 else "-")
+    assert run_minor_sites(clean, strands, meta, S, KNOWN) == []
+
+    # 82% C10 + 18% pathogenic insCCCC (C11) MUST be caught (never blinded).
+    clean_mut = []
+    for idx in range(240):
+        row = dict.fromkeys(peers_c7, 7)
+        row[target] = 11 if idx % 100 < 18 else (9 if idx % 20 == 19 else 10)
+        clean_mut.append(row)
+    got_c11 = run_minor_sites(clean_mut, strands, meta, S, KNOWN)
+    assert len(got_c11) == 1 and got_c11[0]["site"] == target and got_c11[0]["minor"] == 11
+
+
+@pytest.mark.parametrize(("major_len", "minor_len"), [(7, 8), (6, 7)])
+def test_run_minor_catches_canonical_pathogenic_minorities_when_max_measured_is_c4(
+    major_len: int, minor_len: int
+) -> None:
+    """Low-X alleles whose only >=200-read peer class is C4 must still catch C7->C8 and C6->C7."""
+    peers_c4 = {("run", 10 + i * 60): ("C", 4) for i in range(6)}
+    target = ("run", 500)
+    meta = {**peers_c4, target: ("C", major_len)}
+    clean = []
+    strands = []
+    for idx in range(180):
+        row = dict.fromkeys(peers_c4, 4)
+        row[target] = minor_len if idx % 100 < 18 else major_len
+        clean.append(row)
+        strands.append("+" if idx % 2 == 0 else "-")
+    got = run_minor_sites(clean, strands, meta, S, KNOWN)
+    assert len(got) == 1 and got[0]["site"] == target and got[0]["minor"] == minor_len
+
+
+@pytest.mark.parametrize("noisy_strand", ["+", "-"])
+def test_cleaner_strand_long_major_resolves_asymmetric_stutter_on_both_strands(
+    noisy_strand: str,
+) -> None:
+    """Round 3 #4: active +/- cleaner-strand branches of _cleaner_strand_long_major (L404/L406)."""
+    peers_c7 = {("run", 10 + i * 60): ("C", 7) for i in range(4)}
+    target = ("run", 300)
+    meta = {**peers_c7, target: ("C", 10)}
+    clean_wt, clean_mut, strands = [], [], []
+    for idx in range(240):
+        strand = "+" if idx % 2 == 0 else "-"
+        s_idx = idx // 2  # 0..119 per strand
+        noisy = strand == noisy_strand
+        # C7 peers: noisy strand 55% pure vs cleaner strand 95% pure (purity diff 0.40 >= 0.10).
+        peer_len = 6 if (noisy and s_idx % 20 < 9) or (not noisy and s_idx % 20 == 0) else 7
+        row_wt = dict.fromkeys(peers_c7, peer_len)
+        # Pure C10: noisy strand 85% C9 pulls pooled mode to C9 (>8); cleaner strand median stays C10.
+        row_wt[target] = 9 if (noisy and s_idx < 102) or (not noisy and s_idx < 24) else 10
+        clean_wt.append(row_wt)
+
+        # 82% C10 + 18% C11 (insCCCC): pooled mode stays C9, cleaner median is C10, C11 detected.
+        row_mut = dict.fromkeys(peers_c7, peer_len)
+        if s_idx < 22:
+            row_mut[target] = 11
+        elif (noisy and s_idx < 100) or (not noisy and s_idx < 46):
+            row_mut[target] = 9
+        else:
+            row_mut[target] = 10
+        clean_mut.append(row_mut)
+        strands.append(strand)
+
+    assert run_minor_sites(clean_wt, strands, meta, S, KNOWN) == []
+    got = run_minor_sites(clean_mut, strands, meta, S, KNOWN)
+    assert len(got) == 1 and got[0]["site"] == target
+    assert (got[0]["major"], got[0]["minor"]) == (10, 11)

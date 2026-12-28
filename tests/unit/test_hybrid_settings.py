@@ -218,11 +218,59 @@ def test_hybrid_phase_tunables_default_unchanged() -> None:
         ("igv_gene_margin_bp", -1),
         ("igv_max_reads_per_allele", 0),
         ("igv_gene_annotation", ""),
+        ("slippage_recognition", 1),
+        ("slippage_max_parent_frac_minus1", -0.1),
+        ("slippage_max_parent_frac_minus1", 1.5),
+        ("slippage_max_parent_frac_minus2", 0.5),
+        ("slippage_max_parent_frac_plus1", -0.1),
+        ("slippage_verify_max_reads", 0),
+        ("slippage_min_concordance", 1.5),
+        ("max_spanning_reads_cap", 0),
+        ("max_spanning_reads_cap", True),
+        ("max_spanning_reads_cap", 10.5),
+        ("flank_slice_bp", -1),
+        ("flank_slice_bp", False),
+        ("amplicon_primer_guard_bp", -1),
+        ("genomic_skew_ratio_threshold", 1.0),
+        ("genomic_skew_ratio_threshold", 0.5),
+        ("genomic_skew_ratio_threshold", True),
+        ("genomic_skew_ratio_threshold", float("nan")),
     ],
 )
 def test_hybrid_rejects_invalid(field: str, value: object) -> None:
     with pytest.raises(ValueError, match=f"hybrid.{field}"):
         HybridSettings(**{field: value})  # type: ignore[arg-type]
+
+
+def test_hybrid_wave2_flank_assay_reservoir_defaults() -> None:
+    h = DEFAULT_SETTINGS.hybrid
+    assert h.max_spanning_reads_cap == 12000
+    assert h.flank_slice_bp == 80
+    assert h.amplicon_primer_guard_bp == 25
+    assert h.genomic_skew_ratio_threshold == 3.0
+    edge = HybridSettings(
+        max_spanning_reads_cap=1,
+        flank_slice_bp=0,
+        amplicon_primer_guard_bp=0,
+        genomic_skew_ratio_threshold=1.1,
+    )
+    assert (edge.max_spanning_reads_cap, edge.flank_slice_bp, edge.amplicon_primer_guard_bp) == (
+        1,
+        0,
+        0,
+    )
+    assert edge.genomic_skew_ratio_threshold == 1.1
+
+
+def test_hybrid_slippage_defaults() -> None:
+    h = DEFAULT_SETTINGS.hybrid
+    assert h.slippage_recognition is True
+    assert (
+        h.slippage_max_parent_frac_minus1,
+        h.slippage_max_parent_frac_minus2,
+        h.slippage_max_parent_frac_plus1,
+    ) == (0.25, 0.08, 0.05)
+    assert (h.slippage_verify_max_reads, h.slippage_min_concordance) == (40, 0.90)
 
 
 @pytest.mark.parametrize(("field", "value"), [("engine", "assembly"), ("assay", "wgs")])

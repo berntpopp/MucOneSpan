@@ -214,3 +214,54 @@ def test_borderline_smear_candidate_is_smear_ambiguous() -> None:
     wide = HybridSettings(smear_test_borderline_factor=1e6)
     model = fit_length_model(spans(60, 120, 3, smear_frac=0.45), wide, ANCH)
     assert "smear_ambiguous" in [r["reason"] for r in model.gate_relevant_rejections]
+
+
+def test_zero_kde_grid_margin_with_equal_lengths_does_not_crash() -> None:
+    # P0 #10b: kde_grid_margin_bp=0.0 with identical span lengths produces an empty KDE grid;
+    # _select must fall back to the median center instead of raising ValueError on max([]).
+    seq = synth.allele(["X"] * 30)
+    equal = [SpanRead(f"r{i}", seq, 20.0, "+", 0, "motif") for i in range(40)]
+    model = fit_length_model(equal, HybridSettings(kde_grid_margin_bp=0.0), ANCH)
+    assert len(model.peaks) == 1
+    assert model.peaks[0].center_bp == float(len(seq))
+    assert model.peaks[0].support == 40
+
+
+def test_without_dimers_fails_closed_when_all_reads_flagged_as_dimers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P0 #10c: if recognise_dimers ever returns all spans, rest=[] must fail closed cleanly.
+    from muc_one_span.hybrid import lengths as lengths_mod
+    from muc_one_span.hybrid.dimers import DimerCall
+
+    reads = spans(30, 40, 21)
+    monkeypatch.setattr(
+        lengths_mod,
+        "recognise_dimers",
+        lambda cands, peaks, anchors, settings: DimerCall(list(cands), [], [peaks[0][0]]),
+    )
+    model = fit_length_model(reads, S, ANCH)
+    assert len(model.peaks) == 1
+    assert model.dimer_products == []
+
+
+def test_bonferroni_n_tests_excludes_smear_guarded_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P0 #10a: a smear_guarded below-top peak is NOT smear-tested, so it must NOT inflate
+    # Bonferroni n_tests for other below-top candidates.
+    from muc_one_span.hybrid import lengths as lengths_mod
+
+    seen_n_tests: list[int] = []
+    real_verdict = lengths_mod.smear_verdict
+
+    def spy_verdict(p_value: float, n_tests: int, settings: HybridSettings) -> str:
+        seen_n_tests.append(n_tests)
+        return real_verdict(p_value, n_tests, settings)
+
+    monkeypatch.setattr(lengths_mod, "smear_verdict", spy_verdict)
+    # Top at 80u (200 reads), smear-guarded below-top allele at 55u (150 reads >= 0.5*200),
+    # plus 1 small unguarded below-top candidate at 30u (10 reads). Only 1 peak is tested!
+    reads = spans(80, 200, 31) + spans(55, 150, 32) + spans(30, 10, 33)
+    fit_length_model(reads, S, ANCH)
+    assert seen_n_tests == [1]
