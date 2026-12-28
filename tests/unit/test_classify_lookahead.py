@@ -25,7 +25,7 @@ def _rd():
 # --- H1: dupA before short tail (< minimum_size) must keep dupA ---
 
 
-@pytest.mark.parametrize("tail_len", [1, 10, 28, 29])
+@pytest.mark.parametrize("tail_len", [1, 10, 28, 29, 30, 42, 57, 59])
 def test_dupa_before_short_tail_keeps_dupa_mutation(tail_len: int) -> None:
     rd = _rd()
     x = rd.repeats["X"]
@@ -34,8 +34,21 @@ def test_dupa_before_short_tail_keeps_dupa_mutation(tail_len: int) -> None:
 
     result = classify_sequence(seq, rd)
 
-    assert [m.get("mutation_name") for m in result["mutations_detected"]] == ["dupA"]
+    named = [m.get("mutation_name") for m in result["mutations_detected"] if m.get("mutation_name")]
+    assert named == ["dupA"]
     assert result["repeats"][1]["type"] == "X:dupA"
+
+
+@pytest.mark.parametrize("tail_len", [30, 42, 57])
+def test_benign_pos1_g2a_in_partial_tail_not_miscalled_as_dupa(tail_len: int) -> None:
+    rd = _rd()
+    x = rd.repeats["X"]
+    g2a_tail = ("A" + x[1:])[:tail_len]
+
+    result = classify_sequence(x + x + g2a_tail, rd)
+
+    assert "dupA" not in [m.get("mutation_name") for m in result["mutations_detected"]]
+    assert result["repeats"][1]["type"] == "X"
 
 
 # --- M1: multi-base indels after X/C count as 1 contiguous event each ---
@@ -184,6 +197,50 @@ def test_extract_and_remap_unlinks_partial_bam_and_bai_on_failure(tmp_path: Path
     assert not partial_bam.exists()
     assert not partial_bai.exists()
     assert not (out_dir / "cluster_reads.fq").exists()
+
+
+def test_extract_and_remap_unlinks_cluster_and_stale_bams_on_extract_failure(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stale_bam = out_dir / "allele_reads.bam"
+    stale_bai = out_dir / "allele_reads.bam.bai"
+    stale_bam.write_bytes(b"stale")
+    stale_bai.write_bytes(b"stale")
+    partial_cluster = out_dir / "cluster_reads.bam"
+    partial_cluster_csi = out_dir / "cluster_reads.bam.csi"
+
+    def failing_extract(
+        bam: Path,
+        contigs: str | list[str],
+        dest_dir: Path,
+        *,
+        output_name: str = "allele_reads.bam",
+        timeout: float | None = None,
+    ) -> Path:
+        partial_cluster.write_bytes(b"partial")
+        partial_cluster_csi.write_bytes(b"partial")
+        raise TimeoutError("extract timed out")
+
+    with (
+        patch("muc_one_span.calling.extract_allele_reads", side_effect=failing_extract),
+        pytest.raises(TimeoutError, match="extract timed out"),
+    ):
+        _extract_and_remap_reads(
+            tmp_path / "in.bam",
+            ["contig_51"],
+            "contig_51",
+            tmp_path / "ref.fa",
+            out_dir,
+            threads=1,
+            timeout=30.0,
+        )
+
+    assert not partial_cluster.exists()
+    assert not partial_cluster_csi.exists()
+    assert not stale_bam.exists()
+    assert not stale_bai.exists()
 
 
 # --- L4: missing or duplicate preferredRowNames marker raises ValueError ---

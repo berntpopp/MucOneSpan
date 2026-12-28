@@ -74,7 +74,7 @@ scientific defaults, not recommendations to tune against a validation sample.
 | `run.clair3_model` | `""` | Model path; empty preserves the external default. |
 | `run.reference` | `null` | Reference FASTA path; bundled ladder when omitted (also passed to `samtools fastq --reference` for CRAM decoding in hybrid mode). |
 | `run.minimap2_preset` | `null` | Explicit preset or automatic platform selection. |
-| `run.mapping_timeout` | `3600.0` | Total mapping and per-allele remapping budget in seconds, including sorting, indexing and cleanup; finite number >0. `map`/`call`/`run --mapping-timeout` overrides it. |
+| `run.mapping_timeout` | `3600.0` | Total mapping and per-allele remapping budget in seconds, including sorting, indexing and cleanup; finite number >0. `map`/`run --mapping-timeout` overrides it (`call` reads `run.mapping_timeout` via `--config`). |
 | `run.report` | `false` | Generate the optional HTML report. |
 | `run.report_igv` | `"off"` | IGV alignment browser in the HTML report: `embedded`, `sidecar` or `off`. With the hybrid engine it shows the MUC1 gene, repeat-unit and mutation tracks above each allele's assigned reads. |
 | `run.igv_session` | `false` | Hybrid engine only (`--igv-session`): keep `igv/` in the output for IGV Desktop: `igv_session.xml` (relative paths; open via File > Open Session), `igv_reference.fa` + `.fai` (the display alleles), `mapping.bam` + `.bai` (each allele's assigned reads), `genes.bed`, `units.bed`, `mutations.bed` and `loci.bed` (every allele and mutation is a region of interest). Works with or without `run.report_igv`; without it, an IGV report's intermediate `igv/` folder is removed. Boolean. |

@@ -290,10 +290,9 @@ def _forward_classify(
         if canonical_result is not None and mutation_result is not None:
             assert canonical_size is not None and mutation_size is not None
             canon_rem = len(sequence) - (pos + canonical_size)
-            mut_rem = len(sequence) - (pos + mutation_size)
             if canon_rem == 0:
                 best_result, best_window_size = canonical_result, canonical_size
-            elif 0 < canon_rem < minimum_size or 0 < mut_rem < minimum_size:
+            elif 0 < canon_rem < minimum_size:
                 best_result, best_window_size = mutation_result, mutation_size
             else:
                 c_next_indels, c_next_edits = _score_next_unit(

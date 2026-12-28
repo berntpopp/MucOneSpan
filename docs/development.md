@@ -345,8 +345,8 @@ The evaluator records `fixed_repeat_count` and the generic
 
 Mapping and ladder per-allele remapping retain the streaming
 `minimap2 -> samtools sort` pipe (`run_tool_pipeline`).
-`run.mapping_timeout` / `map --mapping-timeout` / `call --mapping-timeout` /
-`run --mapping-timeout` set a finite positive total budget (default 3600 seconds)
+`run.mapping_timeout` (via `--config`, or `map --mapping-timeout` /
+`run --mapping-timeout`) sets a finite positive total budget (default 3600 seconds)
 shared across extraction, remapping, sorting, indexing, and cleanup. Tool groups
 are isolated, stderr drains concurrently, and failure/interruption/timeout
 terminates the launched groups and removes partial BAM/index files. On Linux, an isolated

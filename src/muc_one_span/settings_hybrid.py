@@ -267,7 +267,7 @@ class HybridSettings:
     phase_run_minor_min_share: float = 0.09
     phase_run_minor_max_reads: int = 2000
     # The same tier also tests each run's bounded but impure observations (both bounding
-    # bases kept, another base inside the run): insG, insG_pos58 and delinsAT split an X
+    # bases kept, another base inside the run): insG and delinsAT split an X
     # unit's C7 run, so a carrier read never observes it cleanly. The share of reads
     # whose longest stretch is a known-event run signature (hybrid.known_events) is
     # deconvolved against the peer runs' rate, with the Task 15f stutter probability of

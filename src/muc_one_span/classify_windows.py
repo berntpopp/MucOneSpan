@@ -152,6 +152,28 @@ def _count_indel_events(diffs: list[dict]) -> int:
     return events
 
 
+def _score_partial_prefix(
+    tail: str,
+    repeat_dict: RepeatDictionary,
+    *,
+    distance_fn: Callable[[str, str], int] = edit_distance,
+    characterize_fn: Callable[[str, str], list[dict]] = characterize_differences,
+) -> tuple[int, int] | None:
+    """Score a truncated 3' tail against repeat prefixes ``ref[:len(tail)]``."""
+    tail_len = len(tail)
+    prefix_id = ""
+    prefix_dist: int | float = float("inf")
+    for repeat_id, ref_seq in repeat_dict.repeats.items():
+        dist = distance_fn(ref_seq[:tail_len], tail)
+        if dist < prefix_dist:
+            prefix_dist = dist
+            prefix_id = repeat_id
+    if not prefix_id:
+        return None
+    prefix_diffs = characterize_fn(repeat_dict.repeats[prefix_id][:tail_len], tail)
+    return _count_indel_events(prefix_diffs), int(prefix_dist)
+
+
 def score_next_unit(
     sequence: str,
     next_pos: int,
@@ -169,7 +191,13 @@ def score_next_unit(
     if next_rem == 0:
         return 0, 0
     if next_rem < minimum_size:
-        return 1, next_rem
+        prefix_score = _score_partial_prefix(
+            sequence[next_pos:],
+            repeat_dict,
+            distance_fn=distance_fn,
+            characterize_fn=characterize_fn,
+        )
+        return prefix_score if prefix_score is not None else (1, next_rem)
 
     mut_score: tuple[int, int] | None = None
     for probe_size in probe_sizes_generator(
@@ -198,8 +226,23 @@ def score_next_unit(
         effective,
         distance_fn=distance_fn,
     )
-    if not best_id:
+    best_score: tuple[int, int] | None = None
+    if best_id:
+        diffs = characterize_fn(
+            repeat_dict.repeats[best_id], sequence[next_pos : next_pos + best_size]
+        )
+        best_score = (_count_indel_events(diffs), best_dist)
+
+    if next_rem < unit_length:
+        prefix_score = _score_partial_prefix(
+            sequence[next_pos:],
+            repeat_dict,
+            distance_fn=distance_fn,
+            characterize_fn=characterize_fn,
+        )
+        if prefix_score is not None and (best_score is None or prefix_score < best_score):
+            best_score = prefix_score
+
+    if best_score is None:
         return 1, next_rem
-    diffs = characterize_fn(repeat_dict.repeats[best_id], sequence[next_pos : next_pos + best_size])
-    indels = _count_indel_events(diffs)
-    return indels, best_dist
+    return best_score

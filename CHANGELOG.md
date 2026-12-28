@@ -111,7 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Fixed multi-allelic `FORMAT/AF` index compaction, `NaN`/out-of-range handling,
     and missing-ALT fallback in `vcf.py`.
   - Streamed ladder per-allele remapping via `run_tool_pipeline` under a single
-    `mapping_timeout` budget forwarded from `run`/`call --mapping-timeout`,
+    `mapping_timeout` budget forwarded from `run --mapping-timeout` /
+    `run.mapping_timeout` (`--config` for standalone `call`),
     cleaned partial BAM/index files on failure, respected per-allele thread splits,
     updated haplotag depth status consistently, and wired custom `repeat_length_bp`
     and `annotate_selection_qc` into standalone `cli.py::alleles`.

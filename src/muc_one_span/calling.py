@@ -133,17 +133,14 @@ def _extract_and_remap_reads(
     deadline = time.monotonic() + timeout
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Extract reads from all cluster contigs (ladder coordinates; intermediate)
-    cluster_bam = extract_allele_reads(
-        bam_path,
-        cluster_contigs,
-        output_dir,
-        output_name="cluster_reads.bam",
-        timeout=_remaining(deadline),
+    cluster_bam = output_dir / "cluster_reads.bam"
+    cluster_artifacts = (
+        cluster_bam,
+        Path(f"{cluster_bam}.bai"),
+        Path(f"{cluster_bam}.csi"),
+        cluster_bam.with_suffix(".bai"),
+        cluster_bam.with_suffix(".csi"),
     )
-
-    # 2. Stream BAM -> FASTQ directly to disk, then drop the cluster BAM so
-    #    allele_reads.bam is only ever the remapped single-contig BAM.
     fastq_path = output_dir / "cluster_reads.fq"
     remapped_bam = output_dir / "allele_reads.bam"
     remapped_artifacts = (
@@ -155,6 +152,16 @@ def _extract_and_remap_reads(
     )
     try:
         try:
+            # 1. Extract reads from all cluster contigs (ladder coordinates; intermediate)
+            cluster_bam = extract_allele_reads(
+                bam_path,
+                cluster_contigs,
+                output_dir,
+                output_name="cluster_reads.bam",
+                timeout=_remaining(deadline),
+            )
+            # 2. Stream BAM -> FASTQ directly to disk, then drop the cluster BAM so
+            #    allele_reads.bam is only ever the remapped single-contig BAM.
             with fastq_path.open("wb") as fq_out:
                 run_tool_pipeline(
                     [["samtools", "fastq", str(cluster_bam)]],
@@ -162,8 +169,8 @@ def _extract_and_remap_reads(
                     stdout=fq_out,
                 )
         finally:
-            cluster_bam.unlink(missing_ok=True)
-            Path(f"{cluster_bam}.bai").unlink(missing_ok=True)
+            for artifact in cluster_artifacts:
+                artifact.unlink(missing_ok=True)
 
         # 3. Extract peak contig as mini-reference
         contig_ref = output_dir / f"{peak_contig}.fa"
