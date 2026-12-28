@@ -7,7 +7,6 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
 
 from muc_one_span.mapping import DEFAULT_MINIMAP2_PRESET, _remaining
 from muc_one_span.phasing import (
@@ -20,7 +19,14 @@ from muc_one_span.settings import DEFAULT_SETTINGS, CallingSettings, ReadPhasing
 from muc_one_span.stage_concordance import PILEUP_VCF_NAME, annotate_stage_concordance
 from muc_one_span.tool_pipeline import validate_timeout
 from muc_one_span.tools import run_tool, run_tool_pipeline
-from muc_one_span.vcf import filter_vcf, parse_vcf_genotypes, parse_vcf_variants
+from muc_one_span.vcf import (
+    filter_vcf,
+    parse_vcf_genotypes,
+    parse_vcf_variants,
+)
+from muc_one_span.vcf import (
+    haploid_filter_options as _haploid_filter,
+)
 
 __all__ = [
     "call_variants_per_allele",
@@ -35,47 +41,13 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
-def _haploid_filter(
-    min_qual: float, settings: CallingSettings
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return length-partitioned VCF filter options and their explicit provenance.
-
-    ``calling.haploid_min_qual`` (default 4.0) applies to haploid, length-partitioned
-    calls; ``null`` makes them follow ``run.min_qual``/``--min-qual``. An explicit
-    non-default ``--min-qual`` that is overridden is logged, never silently dropped.
-    """
-    if settings.haploid_min_qual is None:
-        qual, source = float(min_qual), "run.min_qual"
-    else:
-        qual, source = float(settings.haploid_min_qual), "calling.haploid_min_qual"
-        if min_qual != DEFAULT_SETTINGS.run.min_qual:
-            logger.warning(
-                "--min-qual %s is not applied to length-partitioned calls; "
-                "calling.haploid_min_qual=%s is used. Set it to null to follow --min-qual.",
-                min_qual,
-                qual,
-            )
-    options = {
-        "haploid_majority": settings.haploid_majority,
-        "haploid_min_qual": qual,
-        "haploid_alt_fraction": settings.haploid_alt_fraction,
-        "haploid_ref_fraction": settings.haploid_ref_fraction,
-        "haploid_min_informative_ad": settings.haploid_min_informative_ad,
-    }
-    provenance = {
-        "min_qual": qual,
-        "min_qual_source": source,
-        "haploid_majority": settings.haploid_majority,
-    }
-    return options, provenance
-
-
 def extract_allele_reads(
     bam_path: Path,
     contig_names: str | list[str],
     output_dir: Path,
     *,
     output_name: str = "allele_reads.bam",
+    timeout: float | None = None,
 ) -> Path:
     """Extract reads mapped to one or more contigs from a BAM file.
 
@@ -87,6 +59,8 @@ def extract_allele_reads(
         contig_names: Single contig name or list of contig names to extract.
         output_dir: Directory for output files.
         output_name: File name of the extracted BAM inside ``output_dir``.
+        timeout: Optional finite positive timeout budget in seconds shared
+            across ``samtools view`` and ``samtools index``.
 
     Returns:
         Path to the extracted, indexed BAM file.
@@ -94,21 +68,30 @@ def extract_allele_reads(
     if isinstance(contig_names, str):
         contig_names = [contig_names]
 
+    deadline: float | None = None
+    if timeout is not None:
+        validate_timeout(timeout)
+        deadline = time.monotonic() + timeout
+
     output_dir.mkdir(parents=True, exist_ok=True)
     out_bam = output_dir / output_name
 
-    run_tool(
-        [
-            "samtools",
-            "view",
-            "-b",
-            "-o",
-            str(out_bam),
-            str(bam_path),
-            *contig_names,
-        ]
-    )
-    run_tool(["samtools", "index", str(out_bam)])
+    view_cmd = [
+        "samtools",
+        "view",
+        "-b",
+        "-o",
+        str(out_bam),
+        str(bam_path),
+        *contig_names,
+    ]
+    index_cmd = ["samtools", "index", str(out_bam)]
+    if deadline is not None:
+        run_tool(view_cmd, timeout=_remaining(deadline))
+        run_tool(index_cmd, timeout=_remaining(deadline))
+    else:
+        run_tool(view_cmd)
+        run_tool(index_cmd)
 
     return out_bam
 
@@ -152,12 +135,24 @@ def _extract_and_remap_reads(
 
     # 1. Extract reads from all cluster contigs (ladder coordinates; intermediate)
     cluster_bam = extract_allele_reads(
-        bam_path, cluster_contigs, output_dir, output_name="cluster_reads.bam"
+        bam_path,
+        cluster_contigs,
+        output_dir,
+        output_name="cluster_reads.bam",
+        timeout=_remaining(deadline),
     )
 
     # 2. Stream BAM -> FASTQ directly to disk, then drop the cluster BAM so
     #    allele_reads.bam is only ever the remapped single-contig BAM.
     fastq_path = output_dir / "cluster_reads.fq"
+    remapped_bam = output_dir / "allele_reads.bam"
+    remapped_artifacts = (
+        remapped_bam,
+        Path(f"{remapped_bam}.bai"),
+        Path(f"{remapped_bam}.csi"),
+        remapped_bam.with_suffix(".bai"),
+        remapped_bam.with_suffix(".csi"),
+    )
     try:
         try:
             with fastq_path.open("wb") as fq_out:
@@ -180,7 +175,8 @@ def _extract_and_remap_reads(
         run_tool(["samtools", "faidx", str(contig_ref)], timeout=_remaining(deadline))
 
         # 4. Stream minimap2 | samtools sort directly to BAM (never buffer SAM in RAM)
-        remapped_bam = output_dir / "allele_reads.bam"
+        for artifact in remapped_artifacts:
+            artifact.unlink(missing_ok=True)
         run_tool_pipeline(
             [
                 [
@@ -205,6 +201,10 @@ def _extract_and_remap_reads(
             timeout=_remaining(deadline),
         )
         run_tool(["samtools", "index", str(remapped_bam)], timeout=_remaining(deadline))
+    except BaseException:
+        for artifact in remapped_artifacts:
+            artifact.unlink(missing_ok=True)
+        raise
     finally:
         fastq_path.unlink(missing_ok=True)
 

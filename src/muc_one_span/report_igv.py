@@ -271,15 +271,16 @@ def run_igv_report(
             safe = js_json_literal(fragment, fallback)
             generated = generated[:value_start] + safe + generated[value_end:]
 
-        if generated.count(_IGV_PREFERRED_ROWS_MARKER) == 1:
-            pref_start = generated.index(_IGV_PREFERRED_ROWS_MARKER) + len(
-                _IGV_PREFERRED_ROWS_MARKER
+        if generated.count(_IGV_PREFERRED_ROWS_MARKER) != 1:
+            raise ValueError(
+                "Generated IGV sidecar does not contain exactly one preferredRowNames marker."
             )
-            pref_end = generated.find("\n", pref_start)
-            if pref_end == -1:
-                pref_end = len(generated)
-            safe_pref = js_json_literal(json.dumps(list(preferred_rows or [])), "[]") + ";"
-            generated = generated[:pref_start] + safe_pref + generated[pref_end:]
+        pref_start = generated.index(_IGV_PREFERRED_ROWS_MARKER) + len(_IGV_PREFERRED_ROWS_MARKER)
+        pref_end = generated.find("\n", pref_start)
+        if pref_end == -1:
+            pref_end = len(generated)
+        safe_pref = js_json_literal(json.dumps(list(preferred_rows or [])), "[]") + ";"
+        generated = generated[:pref_start] + safe_pref + generated[pref_end:]
 
         if generated.count(IGV_REPORT_LIBRARY_MARKER) != 1:
             raise ValueError("Generated IGV sidecar does not contain verified library marker.")

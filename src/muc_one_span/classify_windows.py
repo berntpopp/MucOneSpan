@@ -131,6 +131,27 @@ def best_distance_window(
     return best_id, int(best_dist) if best_id else 999, best_window_size
 
 
+def _count_indel_events(diffs: list[dict]) -> int:
+    """Count contiguous insertion or deletion runs as 1 indel event each."""
+    events = 0
+    prev_type: str | None = None
+    prev_pos: int | None = None
+    for diff in diffs:
+        dtype = diff["type"]
+        pos = int(diff["pos"])
+        if dtype == "insertion":
+            if prev_type != "insertion" or pos != prev_pos:
+                events += 1
+            prev_type, prev_pos = dtype, pos
+        elif dtype == "deletion":
+            if prev_type != "deletion" or prev_pos is None or pos != prev_pos + 1:
+                events += 1
+            prev_type, prev_pos = dtype, pos
+        else:
+            prev_type, prev_pos = None, None
+    return events
+
+
 def score_next_unit(
     sequence: str,
     next_pos: int,
@@ -180,5 +201,5 @@ def score_next_unit(
     if not best_id:
         return 1, next_rem
     diffs = characterize_fn(repeat_dict.repeats[best_id], sequence[next_pos : next_pos + best_size])
-    indels = sum(1 for d in diffs if d["type"] in ("insertion", "deletion"))
+    indels = _count_indel_events(diffs)
     return indels, best_dist

@@ -318,6 +318,6 @@ def write_igv_inputs(
     for name, lines in files.items():
         (directory / name).write_text("".join(lines), encoding="utf-8")
     tracks = [(UNIT_TRACK, directory / "units.bed"), (MUTATION_TRACK, directory / "mutations.bed")]
-    if gene is not None:
+    if gene is not None and genes:
         tracks.insert(0, (GENE_TRACK, directory / "genes.bed"))
     return IgvFiles(fasta, directory / "loci.bed", tracks, names, lengths)

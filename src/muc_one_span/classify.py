@@ -289,34 +289,41 @@ def _forward_classify(
 
         if canonical_result is not None and mutation_result is not None:
             assert canonical_size is not None and mutation_size is not None
-            c_next_indels, c_next_edits = _score_next_unit(
-                sequence,
-                pos + canonical_size,
-                repeat_dict,
-                unit_length,
-                probe_limit,
-                effective,
-                distance_fn=edit_distance,
-                characterize_fn=characterize_differences,
-            )
-            m_next_indels, m_next_edits = _score_next_unit(
-                sequence,
-                pos + mutation_size,
-                repeat_dict,
-                unit_length,
-                probe_limit,
-                effective,
-                distance_fn=edit_distance,
-                characterize_fn=characterize_differences,
-            )
-            mut_parent = mutation_result["parent_repeat"]
-            m_unit_indels = 1 if mutation_size != len(repeat_dict.repeats[mut_parent]) else 0
-            canon_score = (c_next_indels, c_next_edits, 0)
-            mut_score = (m_unit_indels + m_next_indels, m_next_edits, 1)
-            if canon_score < mut_score:
+            canon_rem = len(sequence) - (pos + canonical_size)
+            mut_rem = len(sequence) - (pos + mutation_size)
+            if canon_rem == 0:
                 best_result, best_window_size = canonical_result, canonical_size
-            else:
+            elif 0 < canon_rem < minimum_size or 0 < mut_rem < minimum_size:
                 best_result, best_window_size = mutation_result, mutation_size
+            else:
+                c_next_indels, c_next_edits = _score_next_unit(
+                    sequence,
+                    pos + canonical_size,
+                    repeat_dict,
+                    unit_length,
+                    probe_limit,
+                    effective,
+                    distance_fn=edit_distance,
+                    characterize_fn=characterize_differences,
+                )
+                m_next_indels, m_next_edits = _score_next_unit(
+                    sequence,
+                    pos + mutation_size,
+                    repeat_dict,
+                    unit_length,
+                    probe_limit,
+                    effective,
+                    distance_fn=edit_distance,
+                    characterize_fn=characterize_differences,
+                )
+                mut_parent = mutation_result["parent_repeat"]
+                m_unit_indels = 1 if mutation_size != len(repeat_dict.repeats[mut_parent]) else 0
+                canon_score = (c_next_indels, c_next_edits, 0)
+                mut_score = (m_unit_indels + m_next_indels, m_next_edits, 1)
+                if canon_score < mut_score:
+                    best_result, best_window_size = canonical_result, canonical_size
+                else:
+                    best_result, best_window_size = mutation_result, mutation_size
             best_dist = 0
             exact_found = True
         elif mutation_result is not None and mutation_size is not None:
