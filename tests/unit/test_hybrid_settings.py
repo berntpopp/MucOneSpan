@@ -235,11 +235,20 @@ def test_hybrid_phase_tunables_default_unchanged() -> None:
         ("genomic_skew_ratio_threshold", 0.5),
         ("genomic_skew_ratio_threshold", True),
         ("genomic_skew_ratio_threshold", float("nan")),
+        ("phase_single_event_alpha", 0.51),
+        ("phase_single_event_alpha", 0.95),
+        ("phase_run_minor_alpha", 0.51),
+        ("phase_run_minor_alpha", 0.95),
     ],
 )
 def test_hybrid_rejects_invalid(field: str, value: object) -> None:
     with pytest.raises(ValueError, match=f"hybrid.{field}"):
         HybridSettings(**{field: value})  # type: ignore[arg-type]
+
+
+def test_hybrid_alpha_half_boundary_accepted() -> None:
+    edge = HybridSettings(phase_single_event_alpha=0.5, phase_run_minor_alpha=0.5)
+    assert (edge.phase_single_event_alpha, edge.phase_run_minor_alpha) == (0.5, 0.5)
 
 
 def test_hybrid_wave2_flank_assay_reservoir_defaults() -> None:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import statistics
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from muc_one_span.hybrid.allele_fields import UNCONFIRMED_SPLIT_STATUS, selection_detail
@@ -12,6 +14,33 @@ from muc_one_span.hybrid.evidence import FRACTION_DECIMALS
 from muc_one_span.hybrid.lengths import LengthModel
 from muc_one_span.hybrid.spans import ReadCategories
 from muc_one_span.settings import HybridSettings
+
+
+def write_allele_consensus(output_dir: Path, name: str, cons: str, n_reads: int) -> Path:
+    """Write one hybrid allele consensus FASTA and context JSON sidecar."""
+    path = output_dir / f"consensus_{name}.fa"
+    path.write_text(f">{name}\n{cons}\n")
+    context = {"engine": "hybrid", "reads": n_reads, "full_consensus_path": str(path)}
+    (output_dir / f"consensus_{name}_context.json").write_text(
+        json.dumps({**context, "vcf_path": None}, indent=2) + "\n"
+    )
+    return path
+
+
+def insufficient_peaks_message(
+    model: LengthModel, n_spanning: int, settings: HybridSettings
+) -> str:
+    """Actionable InsufficientEvidenceError message when no length peak clears min_peak_reads."""
+    base = (
+        f"hybrid: no allele length peak passed the thresholds "
+        f"(spanning_reads={n_spanning}, min_peak_reads={settings.min_peak_reads}"
+    )
+    if not model.rejected:
+        return f"{base})"
+    top_rej = ", ".join(
+        f"{r['units']}u ({r['support']} reads, {r['reason']})" for r in model.rejected[:3]
+    )
+    return f"{base}; rejected: {top_rej})"
 
 
 def allele_selection_detail(
@@ -50,13 +79,24 @@ def per_allele_selection_details(
     peak_alleles: dict[int, list[str]] = {}
     for name, p_idx in allele_peaks:
         peak_alleles.setdefault(p_idx, []).append(name)
+    multi_peak = len(peak_alleles) >= 2
     for rec, p_idx in zip(unresolved_records, unresolved_peak_idxs, strict=True):
-        if len(owners := peak_alleles.get(p_idx, [])) == 1:
+        if multi_peak and len(owners := peak_alleles.get(p_idx, [])) == 1:
             rec.setdefault("allele", owners[0])
+    kept_peaks = set(peak_alleles)
+    dropped_unresolved = [
+        s
+        for p_idx in sorted(located_by_peak)
+        if p_idx not in kept_peaks
+        for b in UNCONFIRMED_SPLIT_STATUS
+        for s in located_by_peak[p_idx].get(b, [])
+    ]
     details: dict[str, str] = {}
     for name, p_idx in allele_peaks:
         p_loc = located_by_peak.get(p_idx, {})
         own = [s for b in UNCONFIRMED_SPLIT_STATUS for s in p_loc.get(b, [])]
+        if dropped_unresolved:
+            own = [*own, *dropped_unresolved]
         others = [
             o_name
             for o_name, o_idx in allele_peaks

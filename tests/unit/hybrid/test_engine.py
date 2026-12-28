@@ -493,24 +493,26 @@ def test_located_site_formats_flank_and_vntr_sites() -> None:
     )
 
 
-def test_pipeline_validates_hybrid_flanks_against_dictionary(tmp_path: Path) -> None:
+def test_pipeline_validates_flank_anchor_and_clamps_assign_flank_bp(tmp_path: Path) -> None:
     import click
 
-    short_rd = replace(
+    # Too short for flank_anchor_bp (30 bp) -> rejected cleanly at pipeline config boundary.
+    tiny_rd = replace(
         synth.RD,
-        flanking_left=synth.RD.flanking_left[-120:],
-        flanking_right=synth.RD.flanking_right[:120],
+        flanking_left=synth.RD.flanking_left[-15:],
+        flanking_right=synth.RD.flanking_right[:15],
     )
-    small_consensus = replace(DEFAULT_SETTINGS.consensus, flank_length=100)
-    settings = replace(DEFAULT_SETTINGS, consensus=small_consensus)
+    tiny_settings = replace(
+        DEFAULT_SETTINGS, consensus=replace(DEFAULT_SETTINGS.consensus, flank_length=10)
+    )
     fq = _sample(tmp_path)
     with (
-        patch("muc_one_span.config.load_repeat_dictionary", return_value=short_rd),
-        pytest.raises(click.BadParameter, match=r"hybrid\.assign_flank_bp"),
+        patch("muc_one_span.config.load_repeat_dictionary", return_value=tiny_rd),
+        pytest.raises(click.BadParameter, match=r"hybrid\.flank_anchor_bp"),
     ):
         execute_pipeline(
             str(fq),
-            str(tmp_path / "out"),
+            str(tmp_path / "out_tiny"),
             None,
             "",
             1,
@@ -520,8 +522,49 @@ def test_pipeline_validates_hybrid_flanks_against_dictionary(tmp_path: Path) -> 
             "ont",
             None,
             engine="hybrid",
-            settings=settings,
+            settings=tiny_settings,
         )
+
+    # Short flanks (120 bp >= flank_anchor_bp=30, < assign_flank_bp=500) succeed via clamping.
+    short_rd = replace(
+        synth.RD,
+        flanking_left=synth.RD.flanking_left[-120:],
+        flanking_right=synth.RD.flanking_right[:120],
+    )
+    short_settings = replace(
+        DEFAULT_SETTINGS, consensus=replace(DEFAULT_SETTINGS.consensus, flank_length=100)
+    )
+    out_short = tmp_path / "out_short"
+    with (
+        patch("muc_one_span.config.load_repeat_dictionary", return_value=short_rd),
+        patch("muc_one_span.tools.check_tools"),
+    ):
+        execute_pipeline(
+            str(fq),
+            str(out_short),
+            None,
+            "",
+            1,
+            10,
+            5.0,
+            False,
+            "ont",
+            None,
+            engine="hybrid",
+            settings=short_settings,
+        )
+    assert (
+        json.loads((out_short / "summary.json").read_text())["run_status"]["status"] == "completed"
+    )
+
+
+def test_weak_top_peak_raises_informative_insufficient_evidence(tmp_path: Path) -> None:
+    reads = synth.reads(A, 5, err=0.01, seed=41)
+    fq = _fastq(tmp_path / "weak.fastq", reads)
+    with pytest.raises(
+        InsufficientEvidenceError, match=r"spanning_reads=5, min_peak_reads=8; rejected:"
+    ):
+        reconstruct_alleles(fq, tmp_path, synth.RD, DEFAULT_SETTINGS)
 
 
 def test_reconstruct_alleles_cram_forwards_reference_to_read_input(tmp_path: Path) -> None:

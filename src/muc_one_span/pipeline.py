@@ -114,15 +114,12 @@ def execute_pipeline(
         settings.consensus.validate_flanks(rd.flanking_left, rd.flanking_right)
         settings.allele_selection.validate_repeat_length(rd.repeat_length_bp)
         if settings.run.engine == "hybrid":
-            for field_name, extent in (
-                ("hybrid.flank_anchor_bp", settings.hybrid.flank_anchor_bp),
-                ("hybrid.assign_flank_bp", settings.hybrid.assign_flank_bp),
-            ):
-                if extent > len(rd.flanking_left) or extent > len(rd.flanking_right):
-                    raise ValueError(
-                        f"{field_name}={extent} exceeds available dictionary flank "
-                        f"lengths (left={len(rd.flanking_left)}, right={len(rd.flanking_right)})"
-                    )
+            extent = settings.hybrid.flank_anchor_bp
+            if extent > len(rd.flanking_left) or extent > len(rd.flanking_right):
+                raise ValueError(
+                    f"hybrid.flank_anchor_bp={extent} exceeds available dictionary flank "
+                    f"lengths (left={len(rd.flanking_left)}, right={len(rd.flanking_right)})"
+                )
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--config") from exc
     if settings.run.engine == LADDER_ENGINE and settings.run.igv_session:

@@ -494,6 +494,8 @@ class HybridSettings:
             SINGLE_EVENT_SPLIT_MODES,
         )
         _open_unit_interval("hybrid.phase_single_event_alpha", self.phase_single_event_alpha)
+        if self.phase_single_event_alpha > 0.5:
+            raise ValueError("hybrid.phase_single_event_alpha must be <= 0.5")
         _number("hybrid.phase_single_event_min_share", self.phase_single_event_min_share, 0, 1)
         if self.phase_single_event_min_share == 1:
             raise ValueError("hybrid.phase_single_event_min_share must be < 1")
@@ -508,6 +510,8 @@ class HybridSettings:
         _integer("hybrid.phase_run_error_cap", self.phase_run_error_cap, 1)
         _choice("hybrid.phase_run_minor_scope", self.phase_run_minor_scope, RUN_MINOR_SCOPES)
         _open_unit_interval("hybrid.phase_run_minor_alpha", self.phase_run_minor_alpha)
+        if self.phase_run_minor_alpha > 0.5:
+            raise ValueError("hybrid.phase_run_minor_alpha must be <= 0.5")
         _open_unit_interval("hybrid.phase_run_minor_min_share", self.phase_run_minor_min_share)
         _integer("hybrid.phase_run_minor_max_reads", self.phase_run_minor_max_reads, 1)
         _boolean("hybrid.phase_run_minor_in_run", self.phase_run_minor_in_run)

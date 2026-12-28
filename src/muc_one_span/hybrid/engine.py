@@ -40,7 +40,12 @@ from muc_one_span.hybrid.assign import (
     hybrid_references,
     trim_reads_to_draft,
 )
-from muc_one_span.hybrid.engine_summary import build_hybrid_block, per_allele_selection_details
+from muc_one_span.hybrid.engine_summary import (
+    build_hybrid_block,
+    insufficient_peaks_message,
+    per_allele_selection_details,
+    write_allele_consensus,
+)
 from muc_one_span.hybrid.evidence import (
     FRACTION_DECIMALS,
     event_read_support,
@@ -346,16 +351,6 @@ def _groups(
     return out
 
 
-def _write_allele(output_dir: Path, name: str, cons: str, n_reads: int) -> Path:
-    path = output_dir / f"consensus_{name}.fa"
-    path.write_text(f">{name}\n{cons}\n")
-    context = {"engine": "hybrid", "reads": n_reads, "full_consensus_path": str(path)}
-    (output_dir / f"consensus_{name}_context.json").write_text(
-        json.dumps({**context, "vcf_path": None}, indent=2) + "\n"
-    )
-    return path
-
-
 def reconstruct_alleles(
     input_path: Path, output_dir: Path, rd: RepeatDictionary, settings: RuntimeSettings
 ) -> HybridResult:
@@ -386,7 +381,9 @@ def reconstruct_alleles(
     )
     model = fit_length_model(cats.spanning, fit_h, anchors)
     if not model.peaks:
-        raise InsufficientEvidenceError("hybrid: no allele length peak passed the thresholds")
+        raise InsufficientEvidenceError(
+            insufficient_peaks_message(model, len(cats.spanning), fit_h)
+        )
     slippage_spans: list[SpanRead] = []
     if assay == "amplicon":
         slippage_spans = (
@@ -563,7 +560,7 @@ def reconstruct_alleles(
         )
         members[name] = [(m.seq, m.strand) for m in group.members]
         read_names[name] = [m.name for m in group.members] + partial_names.get(name, [])
-        paths[name] = _write_allele(output_dir, name, cons, len(group.members))
+        paths[name] = write_allele_consensus(output_dir, name, cons, len(group.members))
     residual_any = any(alleles[n]["residual_sites"] for n in names)
     if len(kept) == 1:
         alleles.update(single_group_fields(alleles["allele_1"], selection, residual_any))

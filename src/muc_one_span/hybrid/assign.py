@@ -126,9 +126,8 @@ def assign_reads(
         max_error_rate=settings.assign_max_error_rate,
     )
     if threads > 1 and len(unique) >= _ASSIGN_PARALLEL_MIN_READS:
-        chunk = max(1, min(16, len(unique) // (threads * 2) or 1))
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            results = list(pool.map(worker, unique, chunksize=chunk))
+            results = list(pool.map(worker, unique))
     else:
         results = [worker(seq) for seq in unique]
     assigned = dict(zip(unique, results, strict=True))
@@ -172,9 +171,8 @@ def trim_reads_to_draft(
     unique = list(dict.fromkeys(reads))
     worker = partial(trim_to_draft, ref=ref, flank_bp=flank_bp, draft_len=draft_len)
     if threads > 1 and len(unique) >= _TRIM_PARALLEL_MIN_READS:
-        chunk = max(1, min(16, len(unique) // (threads * 2) or 1))
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            results = list(pool.map(worker, unique, chunksize=chunk))
+            results = list(pool.map(worker, unique))
     else:
         results = [worker(seq) for seq in unique]
     trimmed = dict(zip(unique, results, strict=True))
