@@ -491,3 +491,66 @@ def test_located_site_formats_flank_and_vntr_sites() -> None:
         located_site({"site": ("ins", 60), "major": "", "minor": "A", "af": 0.3}, 60)
         == "unresolved heterozygous site at repeat 1 (ins ''>'A', AF 0.3)"
     )
+
+
+def test_pipeline_validates_hybrid_flanks_against_dictionary(tmp_path: Path) -> None:
+    import click
+
+    short_rd = replace(
+        synth.RD,
+        flanking_left=synth.RD.flanking_left[-120:],
+        flanking_right=synth.RD.flanking_right[:120],
+    )
+    small_consensus = replace(DEFAULT_SETTINGS.consensus, flank_length=100)
+    settings = replace(DEFAULT_SETTINGS, consensus=small_consensus)
+    fq = _sample(tmp_path)
+    with (
+        patch("muc_one_span.config.load_repeat_dictionary", return_value=short_rd),
+        pytest.raises(click.BadParameter, match=r"hybrid\.assign_flank_bp"),
+    ):
+        execute_pipeline(
+            str(fq),
+            str(tmp_path / "out"),
+            None,
+            "",
+            1,
+            10,
+            5.0,
+            False,
+            "ont",
+            None,
+            engine="hybrid",
+            settings=settings,
+        )
+
+
+def test_reconstruct_alleles_cram_forwards_reference_to_read_input(tmp_path: Path) -> None:
+    fq = _sample(tmp_path)
+    cram = tmp_path / "in.cram"
+    cram.write_bytes(b"")
+    ref = tmp_path / "hg38.fa"
+    ref.write_text(">chr1\nACGT\n")
+    lines = fq.read_text().splitlines()
+    out = tmp_path / "out"
+    out.mkdir()
+    settings = replace(DEFAULT_SETTINGS, run=replace(DEFAULT_SETTINGS.run, reference=str(ref)))
+    with patch("muc_one_span.tools.run_tool_iter", return_value=iter(lines)) as tool:
+        res = reconstruct_alleles(cram, out, synth.RD, settings)
+    assert res.block["selection_status"] == "resolved"
+    cmd = tool.call_args.args[0]
+    assert cmd[:4] == ["samtools", "fastq", "--reference", str(ref)]
+
+
+def test_reconstruct_alleles_multithreaded_matches_single_thread(tmp_path: Path) -> None:
+    fq = _sample(tmp_path)
+    out1, out4 = tmp_path / "t1", tmp_path / "t4"
+    out1.mkdir()
+    out4.mkdir()
+    s1 = replace(DEFAULT_SETTINGS, run=replace(DEFAULT_SETTINGS.run, threads=1))
+    s4 = replace(DEFAULT_SETTINGS, run=replace(DEFAULT_SETTINGS.run, threads=4))
+    r1 = reconstruct_alleles(fq, out1, synth.RD, s1)
+    r4 = reconstruct_alleles(fq, out4, synth.RD, s4)
+    assert {k: p.read_text() for k, p in r4.consensus_paths.items()} == {
+        k: p.read_text() for k, p in r1.consensus_paths.items()
+    }
+    assert r4.block["selection_status"] == r1.block["selection_status"]

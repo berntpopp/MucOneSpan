@@ -113,6 +113,16 @@ def execute_pipeline(
         settings.reference_layout.validate_repeats(rd.repeats)
         settings.consensus.validate_flanks(rd.flanking_left, rd.flanking_right)
         settings.allele_selection.validate_repeat_length(rd.repeat_length_bp)
+        if settings.run.engine == "hybrid":
+            for field_name, extent in (
+                ("hybrid.flank_anchor_bp", settings.hybrid.flank_anchor_bp),
+                ("hybrid.assign_flank_bp", settings.hybrid.assign_flank_bp),
+            ):
+                if extent > len(rd.flanking_left) or extent > len(rd.flanking_right):
+                    raise ValueError(
+                        f"{field_name}={extent} exceeds available dictionary flank "
+                        f"lengths (left={len(rd.flanking_left)}, right={len(rd.flanking_right)})"
+                    )
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--config") from exc
     if settings.run.engine == LADDER_ENGINE and settings.run.igv_session:
@@ -121,7 +131,9 @@ def execute_pipeline(
             "engine already writes mapping.bam",
             param_hint="--igv-session",
         )
-    ignored = ignored_options(settings, explicit_command_line_options())
+    ignored = ignored_options(
+        settings, explicit_command_line_options(), input_path=Path(input_path)
+    )
     warn_deprecations(settings)
     warn_ignored(ignored)
     configuration_record = write_run_configuration(
@@ -327,14 +339,19 @@ def _hybrid_igv_inputs(
         for allele, names in sorted(read_names.items())
     }
     click.echo("Aligning each allele's assigned reads for the IGV report...")
+    align_kwargs: dict[str, Any] = {
+        "threads": settings.run.threads,
+        "preset": h.igv_minimap2_preset,
+        "timeout": settings.run.mapping_timeout,
+    }
+    if settings.run.reference and Path(input_path).suffix.lower() == ".cram":
+        align_kwargs["cram_reference"] = Path(settings.run.reference)
     bam = align_assigned_reads(
         Path(input_path),
         files.fasta,
         shown,
         igv_dir,
-        threads=settings.run.threads,
-        preset=h.igv_minimap2_preset,
-        timeout=settings.run.mapping_timeout,
+        **align_kwargs,
     )
     window_bp = h.igv_context_units * rd.repeat_length_bp
     rows = [line.split("\t") for line in files.loci.read_text().splitlines()]

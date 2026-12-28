@@ -98,6 +98,7 @@ def read_input(
     *,
     timeout: float | None = None,
     tags: str | None = SAMTOOLS_FASTQ_TAGS,
+    reference: Path | None = None,
 ) -> Iterator[ReadRecord]:
     """Stream FASTQ(.gz) records, or the primary reads of a BAM/CRAM via ``samtools fastq``."""
     suffix = path.suffix.lower()
@@ -105,6 +106,8 @@ def read_input(
         from muc_one_span.tools import run_tool_iter
 
         cmd = ["samtools", "fastq"]
+        if reference is not None and suffix == ".cram":
+            cmd.extend(["--reference", str(reference)])
         if tags:
             cmd.extend(["-T", tags])
         cmd.extend(["-F", NON_PRIMARY_FLAGS, str(path)])

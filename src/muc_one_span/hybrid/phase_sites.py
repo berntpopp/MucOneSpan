@@ -36,7 +36,7 @@ from muc_one_span.hybrid.align import (
 )
 from muc_one_span.hybrid.allele_fields import project_flank_features
 from muc_one_span.hybrid.polish import _runs, extract_run_obs, read_run_length
-from muc_one_span.hybrid.run_strand import run_mixture
+from muc_one_span.hybrid.run_strand import ShiftProfileTable, run_mixture
 from muc_one_span.hybrid.stats import binom_upper_tail
 from muc_one_span.settings import HybridSettings
 
@@ -391,6 +391,8 @@ def _run_consistent(
     site: Site,
     pick: tuple[int, int],
     s: HybridSettings,
+    *,
+    table: ShiftProfileTable | None = None,
 ) -> bool:
     """False when a run site's minor length is stutter or strand-biased (``run_strand``).
 
@@ -408,7 +410,7 @@ def _run_consistent(
         return _column_consistent(feats, strands, site, pick[1], s)
     if _absent_on_a_strand(feats, strands, site, pick[1], s)[0]:
         return False
-    weight, p = run_mixture(feats, strands, meta, site, pick, s)
+    weight, p = run_mixture(feats, strands, meta, site, pick, s, table=table)
     return weight >= s.het_af_min and p >= s.phase_strand_bias_alpha
 
 
@@ -458,13 +460,16 @@ def candidates(
     site_cnt = counts if counts is not None else site_counts(feats)
     modal = modal_meta(site_cnt, meta)
     bg = _run_background(site_cnt, modal, settings.phase_run_bg_window)
+    shift_table: ShiftProfileTable | None = None
     out = []
     for site, c in site_cnt.items():
         major, _ = c.most_common(1)[0]
         if site[0] == "run":
             pick = _run_minor(c, major, bg[site], settings, settings.phase_run_bg_multiplier)
+            if pick is not None and shift_table is None:
+                shift_table = ShiftProfileTable(feats, strands, modal, settings)
             keep = pick is not None and _run_consistent(
-                feats, strands, modal, site, (major, pick[0]), settings
+                feats, strands, modal, site, (major, pick[0]), settings, table=shift_table
             )
         elif site[0] in FLANK_KINDS:
             pick = _flank_minor(c, major, settings)

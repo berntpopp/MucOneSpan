@@ -24,6 +24,7 @@ SUBCLONAL_CI_ALPHA = 0.05
 VAF_DECIMALS = 4
 _SHADOW_DELTA_UNITS = frozenset({-2, -1, 1})
 _SHADOW_REJECTION_REASONS = frozenset({"support_below_threshold", "smear_ambiguous"})
+_FLANK_SITE_KINDS = frozenset({"flank_left", "flank_right"})
 _DEFAULT_UNIT_BP = 60
 
 VALID_SUBCLONAL_SOURCES = frozenset({"run_minor", "flank_subclone", "unconfirmed_run_site"})
@@ -52,10 +53,22 @@ def _repeat_unit_from_site(site: Any, unit_bp: int) -> int | None:
         return None
     kind, pos = site[0], site[1]
     pos_i = _as_int(pos, minimum=0)
-    if not isinstance(kind, str) or pos_i is None:
+    if not isinstance(kind, str) or kind in _FLANK_SITE_KINDS or pos_i is None:
         return None
     idx = pos_i - 1 if kind == "ins" and pos_i > 0 else pos_i
     return idx // unit_bp + 1
+
+
+def _is_flank_site(rec: Mapping[str, Any]) -> bool:
+    if rec.get("kind") in _FLANK_SITE_KINDS:
+        return True
+    site = rec.get("site")
+    return (
+        isinstance(site, Sequence)
+        and not isinstance(site, (str, bytes))
+        and len(site) >= 1
+        and site[0] in _FLANK_SITE_KINDS
+    )
 
 
 def _extract_repeat_unit(rec: Mapping[str, Any], unit_bp: int) -> int | None:
@@ -64,7 +77,11 @@ def _extract_repeat_unit(rec: Mapping[str, Any], unit_bp: int) -> int | None:
             return val
     if (from_site := _repeat_unit_from_site(rec.get("site"), unit_bp)) is not None:
         return from_site
-    if unit_bp > 0 and (pos_i := _as_int(rec.get("pos"), minimum=0)) is not None:
+    if (
+        not _is_flank_site(rec)
+        and unit_bp > 0
+        and (pos_i := _as_int(rec.get("pos"), minimum=0)) is not None
+    ):
         return pos_i // unit_bp + 1
     sites = rec.get("sites")
     if isinstance(sites, Sequence) and not isinstance(sites, (str, bytes)):
@@ -577,15 +594,16 @@ def subclonal_qc_reasons(subclonal_qc: Mapping[str, Any] | None) -> list[str]:
             else ""
         )
         counts = f"{k}/{n}{strand}" if k is not None and n is not None else "counts unavailable"
-        ci_txt = (
-            f"VAF {vaf:.4f} (95% Clopper-Pearson CI {lo:.4f}-{hi:.4f}"
-            if vaf is not None and lo is not None and hi is not None
-            else "VAF unavailable ("
-        )
-        share_txt = f"; stutter-deconvolved share {share:.4f}" if share is not None else ""
+        if vaf is not None and lo is not None and hi is not None:
+            share_txt = f"; stutter-deconvolved share {share:.4f}" if share is not None else ""
+            vaf_txt = f"VAF {vaf:.4f} (95% Clopper-Pearson CI {lo:.4f}-{hi:.4f}{share_txt})"
+        elif share is not None:
+            vaf_txt = f"VAF unavailable (stutter-deconvolved share {share:.4f})"
+        else:
+            vaf_txt = "VAF unavailable"
         reasons.append(
             f"Exploratory (research-use only) subclonal +1 mod 3 candidate "
-            f"[{source}; {loc}{rep}{counts}]: {ci_txt}{share_txt}); "
+            f"[{source}; {loc}{rep}{counts}]: {vaf_txt}; "
             "diagnostic call remains fail-closed INCONCLUSIVE."
         )
     return reasons

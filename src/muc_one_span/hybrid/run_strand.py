@@ -39,6 +39,104 @@ Meta = dict[Site, tuple[str, int]]
 ShiftProfile = dict[str, list[float]]
 
 
+class ShiftProfileTable:
+    """Precomputed per-strand capped length-error counts for O(1) LOO shift profiles."""
+
+    def __init__(
+        self,
+        feats: list[dict[Site, Any]],
+        strands: list[str],
+        meta: Meta,
+        settings: HybridSettings,
+    ) -> None:
+        self.meta = meta
+        self.cap = settings.phase_run_error_cap
+        self.size = 2 * self.cap + 1
+        self.pseudo = settings.hp_background_pseudocount
+        self.strands = list(dict.fromkeys(strands))
+        strand_idx = {st: i for i, st in enumerate(self.strands)}
+        n_strands = len(self.strands)
+        cap, size = self.cap, self.size
+        run_items = [(p, base, ref_len) for p, (base, ref_len) in meta.items()]
+        self._site_err: dict[Site, list[list[int]]] = {
+            p: [[0] * size for _ in range(n_strands)] for p, _b, _l in run_items
+        }
+        self._site_tot: dict[Site, list[int]] = {p: [0] * n_strands for p, _b, _l in run_items}
+        for f, strand in zip(feats, strands, strict=True):
+            si = strand_idx[strand]
+            for p, _base, ref_len in run_items:
+                observed = f.get(p)
+                if observed is not None:
+                    d = observed - ref_len
+                    idx = 0 if d <= -cap else (size - 1 if d >= cap else d + cap)
+                    self._site_err[p][si][idx] += 1
+                    self._site_tot[p][si] += 1
+        self._cls_n: dict[tuple[str, int], int] = {}
+        self._cls_err: dict[tuple[str, int], list[list[int]]] = {}
+        self._cls_tot: dict[tuple[str, int], list[int]] = {}
+        self._base_err: dict[str, list[list[int]]] = {}
+        self._base_tot: dict[str, list[int]] = {}
+        for p, base, ref_len in run_items:
+            ckey = (base, ref_len)
+            self._cls_n[ckey] = self._cls_n.get(ckey, 0) + 1
+            c_err = self._cls_err.get(ckey)
+            if c_err is None:
+                c_err = [[0] * size for _ in range(n_strands)]
+                self._cls_err[ckey] = c_err
+                self._cls_tot[ckey] = [0] * n_strands
+            c_tot = self._cls_tot[ckey]
+            b_err = self._base_err.get(base)
+            if b_err is None:
+                b_err = [[0] * size for _ in range(n_strands)]
+                self._base_err[base] = b_err
+                self._base_tot[base] = [0] * n_strands
+            b_tot = self._base_tot[base]
+            s_err = self._site_err[p]
+            s_tot = self._site_tot[p]
+            for si in range(n_strands):
+                st_t = s_tot[si]
+                if st_t:
+                    c_tot[si] += st_t
+                    b_tot[si] += st_t
+                    se = s_err[si]
+                    ce = c_err[si]
+                    be = b_err[si]
+                    for j in range(size):
+                        v = se[j]
+                        if v:
+                            ce[j] += v
+                            be[j] += v
+
+    def profiles(self, site: Site, length: int) -> ShiftProfile:
+        """Per-strand LOO length-error profile for ``(site, length)`` in O(cap * strands)."""
+        base, site_len = self.meta[site]
+        ckey = (base, length)
+        n_peers = self._cls_n.get(ckey, 0) - (1 if site_len == length else 0)
+        if n_peers > 0:
+            tot_err = self._cls_err[ckey]
+            tot_cnt = self._cls_tot[ckey]
+            subtract = site_len == length
+        else:
+            tot_err = self._base_err[base]
+            tot_cnt = self._base_tot[base]
+            subtract = True
+        s_err = self._site_err[site]
+        s_tot = self._site_tot[site]
+        size, pseudo = self.size, self.pseudo
+        pseudo_mass = pseudo * size
+        out: ShiftProfile = {}
+        for si, strand in enumerate(self.strands):
+            te = tot_err[si]
+            if subtract:
+                se = s_err[si]
+                denom = (tot_cnt[si] - s_tot[si]) + pseudo_mass
+                out[strand] = [(te[j] - se[j] + pseudo) / denom for j in range(size)]
+            else:
+                denom = tot_cnt[si] + pseudo_mass
+                out[strand] = [(te[j] + pseudo) / denom for j in range(size)]
+        return out
+
+
 def shift_profiles(
     feats: list[dict[Site, Any]],
     strands: list[str],
@@ -46,6 +144,8 @@ def shift_profiles(
     site: Site,
     length: int,
     settings: HybridSettings,
+    *,
+    table: ShiftProfileTable | None = None,
 ) -> ShiftProfile:
     """Per-strand length-error profile of runs of the site's base with true ``length``.
 
@@ -53,6 +153,8 @@ def shift_profiles(
     ``hp_background_pseudocount`` per error value, so a strand without peer
     observations is uniform (uninformative) rather than missing.
     """
+    if table is not None:
+        return table.profiles(site, length)
     base = meta[site][0]
     others = [p for p, (b, _n) in meta.items() if p != site and b == base]
     peers = [p for p in others if meta[p][1] == length] or others
@@ -101,6 +203,8 @@ def run_mixture(
     site: Site,
     alleles: tuple[int, int],
     settings: HybridSettings,
+    *,
+    table: ShiftProfileTable | None = None,
 ) -> tuple[float, float]:
     """(minor-length weight, strand-bias p value) of a run site's two-length mixture.
 
@@ -114,8 +218,8 @@ def run_mixture(
     nothing to compare and the p value is 1.
     """
     major, minor = alleles
-    p_minor = shift_profiles(feats, strands, meta, site, minor, settings)
-    p_major = shift_profiles(feats, strands, meta, site, major, settings)
+    p_minor = shift_profiles(feats, strands, meta, site, minor, settings, table=table)
+    p_major = shift_profiles(feats, strands, meta, site, major, settings, table=table)
     obs: dict[str, list[tuple[float, float]]] = {}
     for f, strand in zip(feats, strands, strict=True):
         k = f.get(site)
@@ -133,10 +237,16 @@ def run_mixture(
     return weight, math.erfc(math.sqrt(stat / 2))
 
 
+def _validate_alpha(alpha: float) -> None:
+    if isinstance(alpha, bool) or not math.isfinite(alpha) or not (0.0 < alpha <= 0.5):
+        raise ValueError(f"alpha must lie in (0, 0.5], got {alpha!r}")
+
+
 def share_lower_bound_weighted(
     buckets: Sequence[tuple[tuple[float, float], int]], alpha: float
 ) -> float:
     """One-sided lower confidence bound (level 1 - ``alpha``) over weighted unique buckets."""
+    _validate_alpha(alpha)
     best = event_allele_fraction_weighted(buckets)
     if best <= 0:
         return 0.0
@@ -163,6 +273,7 @@ def share_lower_bound(obs: list[tuple[float, float]], alpha: float) -> float:
     The log-likelihood is concave, so bisection finds it; the loop ends when the float
     interval cannot shrink any further (no tolerance tunable). A weight of 0 gives 0.
     """
+    _validate_alpha(alpha)
     if not obs:
         return 0.0
     return share_lower_bound_weighted(list(Counter(obs).items()), alpha)

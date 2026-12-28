@@ -25,7 +25,7 @@ near 0 however often the stuttered length is seen. Clean observations drop reads
 bounding base changed, so a neighbouring substitution (``CCCCCC[A]AG`` read as
 ``CCCCCCCAG``) is not a +1.
 
-**Within-run events.** insG, insG_pos58 and delinsAT put another base inside an X
+**Within-run events.** insG and delinsAT put another base inside an X
 unit's C7 run, so a carrier read never observes that run cleanly and the clean test
 cannot see such a minority. The site table reads a carrier as the run shortened to its
 longest stretch (C7 -> C6, C5 or C4), the template's run signature (``known_events``).

@@ -12,6 +12,7 @@ configuration value; the hybrid engine does not use them.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 import click
@@ -41,6 +42,8 @@ LADDER_ONLY_OPTIONS = {
 }
 # Ladder options a hybrid run uses when it aligns reads for an IGV report (--report-igv).
 HYBRID_IGV_OPTIONS = frozenset({"mapping_timeout"})
+# Ladder options a hybrid run uses when decoding a CRAM input via samtools fastq.
+HYBRID_CRAM_OPTIONS = frozenset({"reference"})
 IGNORED_OPTION_WARNING = (
     "{option} is ignored by the hybrid engine; use --engine ladder (deprecated)"
 )
@@ -79,17 +82,25 @@ def explicit_command_line_options() -> set[str]:
     }
 
 
-def ignored_options(settings: RuntimeSettings, explicit: Iterable[str]) -> list[dict[str, Any]]:
+def ignored_options(
+    settings: RuntimeSettings,
+    explicit: Iterable[str],
+    *,
+    input_path: Path | None = None,
+) -> list[dict[str, Any]]:
     """Ladder-only options a non-ladder run was given explicitly or by a non-default value.
 
     With ``--report-igv`` or ``--igv-session`` a hybrid run aligns its reads for display, so it uses
-    ``HYBRID_IGV_OPTIONS`` (mapping timeout) and they are not ignored.
+    ``HYBRID_IGV_OPTIONS`` (mapping timeout) and they are not ignored. With a ``.cram`` input,
+    ``--reference`` is passed to ``samtools fastq --reference`` and is not ignored.
     """
     if settings.run.engine == LADDER_ENGINE:
         return []
     chosen = set(explicit)
     aligns = settings.run.report_igv != "off" or settings.run.igv_session
-    used = HYBRID_IGV_OPTIONS if aligns else frozenset()
+    used = set(HYBRID_IGV_OPTIONS) if aligns else set()
+    if input_path is not None and input_path.suffix.lower() == ".cram":
+        used.update(HYBRID_CRAM_OPTIONS)
     records = []
     for name, option in LADDER_ONLY_OPTIONS.items():
         if name in used:

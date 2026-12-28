@@ -102,3 +102,25 @@ def test_read_input_allows_disabling_tags(tmp_path: Path) -> None:
         got = list(read_input(cram, tags=None))
     assert got == [ReadRecord("r1", "ACGT", "IIII")]
     tool.assert_called_once_with(["samtools", "fastq", "-F", "0x900", str(cram)])
+
+
+def test_read_input_passes_reference_for_cram_only(tmp_path: Path) -> None:
+    ref = tmp_path / "hg38.fa"
+    ref.write_text(">chr1\nACGT\n")
+    cram = tmp_path / "reads.CRAM"
+    cram.write_bytes(b"")
+    with patch(
+        "muc_one_span.tools.run_tool_iter", return_value=iter(["@r1", "ACGT", "+", "IIII"])
+    ) as tool:
+        assert list(read_input(cram, reference=ref)) == [ReadRecord("r1", "ACGT", "IIII")]
+    tool.assert_called_once_with(
+        ["samtools", "fastq", "--reference", str(ref), "-T", "dx,qs", "-F", "0x900", str(cram)]
+    )
+
+    bam = tmp_path / "reads.bam"
+    bam.write_bytes(b"")
+    with patch(
+        "muc_one_span.tools.run_tool_iter", return_value=iter(["@r1", "ACGT", "+", "IIII"])
+    ) as tool:
+        assert list(read_input(bam, reference=ref)) == [ReadRecord("r1", "ACGT", "IIII")]
+    tool.assert_called_once_with(["samtools", "fastq", "-T", "dx,qs", "-F", "0x900", str(bam)])
