@@ -199,3 +199,7 @@ Binding owner rules: fully config-driven, no magic numbers; never mention the ev
 - test150b (../MucOneSpan-bench-data/test150b): SEALED. Ladder run done (be5c3c5). Rule v7 preregistered (sha c77d513f…, config bench-config-test150b-v7.json). Hybrid run started 07:20 as systemd unit test150b-hybrid from ../MucOneSpan-gen @ 1d2c416 (run_hybrid.sh).
 - Ledger: ../MucOneSpan-hybrid/.superpowers/sdd/2026-09-24-hybrid-engine-plan-v2/progress.md (all rulings/owner decisions).
 - (2026-09-29) SEALED TEST test150b: ADOPTED under rule v7 (sha c77d513f...). Hybrid vs ladder: 0 FP (0/318), 0 NEG-on-pathogenic (0/582), pooled standard I 0.178 (<=0.20), clean I 0.122 (<=0.15), pathogenic standard 0.883 (>=0.80), clean 0.928 (>=0.90), allele-exact superior on all 3 profiles (p<1e-74). PR #78 pushed (3919878), CI 17/17 all green. Owner approved: PR #78 MERGED into main (aafb2a5). Tagging and publishing v0.17.0.
+
+## Benchmark data archived (2026-12-28)
+
+`../MucOneSpan-bench-data` now holds only `secrets/` and a README. All datasets and results are on the lab NAS as one verified `.tar.zst` per folder; the README there gives the path and the restore command. Restore a folder before rerunning anything that reads it. The default `--out-root` is unchanged.
