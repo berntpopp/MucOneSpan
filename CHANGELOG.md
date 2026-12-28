@@ -58,6 +58,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Repeat catalog parity (`data/repeats/repeats.json`, `scripts/sync_repeat_catalog.py`):**
   Reconciled the bundled 36-repeat / 16-mutation MUC1 catalog and Exon-2 `flanking_hg38`
   with MucOneUp and added standalone/sibling SHA-256 parity validation.
+  **Breaking dictionary name change:** removed duplicate `insG_pos58` (merged into
+  `insG` with `allowed_repeats: ["X", "B"]`).
+- **Hybrid CRAM decoding & weak-peak diagnostics (`hybrid/reads_io.py`, `pipeline.py`,
+  `deprecations.py`, `hybrid/lengths.py`, `hybrid/engine_summary.py`):** Forwarded
+  `--reference` to `samtools fastq --reference` for `.cram` inputs in hybrid mode
+  (no longer flagged in `ignored_options` for CRAM); enforced `min_peak_reads` on the
+  top length peak with descriptive `InsufficientEvidenceError` context (spanning read
+  count, threshold, and top rejected peaks); and clamped short custom flanks
+  (`< assign_flank_bp`) cleanly instead of failing upfront.
+- **Hybrid assignment, shift-profile & threading performance (`hybrid/assign.py`,
+  `hybrid/phase_sites.py`, `hybrid/run_strand.py`, `hybrid/engine.py`):** Added
+  length-pre-filtered, deduplicated multi-threaded read assignment and trimming,
+  O(1) leave-one-out `ShiftProfileTable` counters in `phase_sites`/`single_event`,
+  and non-nested thread budgeting in `hybrid/engine.py`.
 - **Settings validation & documentation (#76, #79):** Added
   `AlleleSelectionSettings.validate_repeat_length`, permitted
   `dominance_zero_primary_extra_reads >= 0`, and documented equal-length ONT `dupC`
@@ -86,6 +100,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `muc1_fs_summary.py`, `subclonal_qc.py`):** Prevented unsupported consensus-polish
   artefacts and exploratory `subclonal_qc` findings from vetoing confirmed `PATHOGENIC`
   calls while keeping compound cis frameshifts fail-closed.
+- **Core classification, VCF, IGV, and ladder calling hardening (`classify.py`,
+  `classify_windows.py`, `vcf.py`, `calling.py`, `pipeline.py`, `cli.py`,
+  `hybrid/igv_gene.py`, `hybrid/igv_tracks.py`, `report_igv.py`, `settings.py`,
+  `config.py`, `nomenclature.py`, `tools.py`, `clinical_data.py`):**
+  - Added 1-unit lookahead with contiguous indel-event counting and truncated-tail
+    safety in `classify.py` to prevent false-positive `X:dupA`/`C:dupA` calls on
+    benign position-1 `G>A` SNPs while preserving true `dupA` calls, and fixed
+    non-`unit_length` standard repeat step advancement.
+  - Fixed multi-allelic `FORMAT/AF` index compaction, `NaN`/out-of-range handling,
+    and missing-ALT fallback in `vcf.py`.
+  - Streamed ladder per-allele remapping via `run_tool_pipeline` under a single
+    `mapping_timeout` budget forwarded from `run`/`call --mapping-timeout`,
+    cleaned partial BAM/index files on failure, respected per-allele thread splits,
+    updated haplotag depth status consistently, and wired custom `repeat_length_bp`
+    and `annotate_selection_qc` into standalone `cli.py::alleles`.
+  - Clipped `hybrid/igv_gene.py` BED12 coordinates to `[0, contig_len]` (skipping
+    empty gene tracks), wired `preferred_rows` into sidecar IGV reports with strict
+    marker validation, resolved config-relative `hybrid.igv_gene_annotation`,
+    validated unknown mutation change types in `config.py`, cached bundled repeat
+    dictionary loads in `nomenclature.py`, cleaned `PATH` in `check_tools`/
+    `get_tool_versions`, and validated/URL-encoded ENA study accessions in
+    `clinical_data.py`.
+- **Hybrid slippage, flank attribution & alpha validation (`hybrid/slippage_qc.py`,
+  `hybrid/slippage.py`, `hybrid/phase.py`, `subclonal_qc.py`, `hybrid/engine_summary.py`,
+  `settings_hybrid.py`, `hybrid/run_strand.py`):** Prevented single-read false
+  rejections on 3–4 read slippage shadows (`cnt >= 2`), applied slippage caps on full
+  core before excluding claimed reads while preserving multi-peak `(p_idx, delta)`
+  entries, guarded `flank_left`/`flank_right` sites (`repeat=None`) and missing-VAF
+  formatting in `subclonal_qc`, preserved dropped-peak unresolved-site details and
+  guarded single-peak `allele_1` tagging, and enforced `0 < alpha <= 0.5` at config
+  load time.
 - `generate` sizes amplicon template counts for MucOneUp's whole-unit stutter,
   which turns `unit_stutter_rate` x units of the full products into stutter
   products (about 6% at 40 units with v4); cases otherwise fell short of the

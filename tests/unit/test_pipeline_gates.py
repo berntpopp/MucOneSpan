@@ -137,3 +137,25 @@ def test_igv_off_skips_preflight_and_create_report(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     preflight.assert_not_called()
     assert calls[0] == "check:minimap2,samtools,bcftools,run_clair3.sh"
+
+
+def test_ladder_run_forwards_mapping_timeout_to_variant_calling(tmp_path: Path) -> None:
+    captured: dict[str, Any] = {}
+
+    def record_call(*_args: Any, **kwargs: Any) -> dict[str, Path]:
+        captured.update(kwargs)
+        return {
+            "allele_1": tmp_path / "a1.vcf.gz",
+            "allele_2": tmp_path / "a2.vcf.gz",
+        }
+
+    result, _ = run_mocked_pipeline(
+        tmp_path,
+        "--mapping-timeout",
+        "1234",
+        extra_patches=[
+            patch("muc_one_span.calling.call_variants_per_allele", side_effect=record_call)
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["mapping_timeout"] == 1234.0

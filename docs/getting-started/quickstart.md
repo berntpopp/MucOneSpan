@@ -30,10 +30,12 @@ parallelizes hybrid read categorization, alignment projection, consensus polishi
 slippage verification, and read-support evaluation (as well as optional IGV alignment),
 while `--assay` selects `amplicon` (primer masking around flanking SNPs including
 `rs4072037` and PCR-artifact relaxations) or `genomic`. The hybrid engine takes no
-platform, coverage, or reference option; those ladder-only options (`--platform`,
-`--min-coverage`, `--mapping-timeout` unless IGV alignment is requested, `--reference`,
+platform, coverage, or reference option (except `--reference` when decoding a `.cram`
+input); those ladder-only options (`--platform`, `--min-coverage`, `--mapping-timeout`
+unless IGV alignment is requested, `--reference` unless input is `.cram`,
 `--clair3-model`, `--min-qual`, `--minimap2-preset`) print a warning and are listed in
-`summary.json["ignored_options"]`. BAM input is streamed read by read through `samtools fastq`,
+`summary.json["ignored_options"]`. BAM and CRAM inputs are streamed read by read through
+`samtools fastq` (passing `--reference` for CRAM decoding when provided),
 so subset a WGS BAM to the MUC1 region first (for example `samtools view -b in.bam chr1:155185000-155195000`
 on hg38, which covers the MUC1 gene; adjust the coordinates for other builds).
 

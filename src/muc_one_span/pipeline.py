@@ -187,6 +187,7 @@ def execute_pipeline(
         preset=preset,
         settings=settings.calling,
         read_phasing_settings=settings.read_phasing,
+        mapping_timeout=settings.run.mapping_timeout,
     )
 
     # Step 4: Build consensus

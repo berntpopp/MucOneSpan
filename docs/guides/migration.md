@@ -15,10 +15,12 @@ behaviour while it is still available.
   phase splitting, read assignment, polishing and per-event read-level
   support); see [Core Concepts](../getting-started/concepts.md#hybrid-engine).
 - A FASTQ run needs no external tool: minimap2, Clair3 and bcftools are not
-  called. A BAM input still needs `samtools` to extract the primary reads.
+  called. A BAM or CRAM input still needs `samtools` to extract the primary
+  reads (pass `--reference` for CRAM decoding when references are not embedded).
 - `--clair3-model`, `--min-qual`, `--minimap2-preset`, `--platform`,
   `--min-coverage`, `--mapping-timeout` (unless IGV alignment is requested), and
-  `--reference` only apply to the ladder engine: the hybrid engine takes its
+  `--reference` (unless decoding a `.cram` input) only apply to the ladder
+  engine: the hybrid engine takes its
   thresholds from `hybrid.*` (for example `hybrid.depth_adequate_spanning` and
   `hybrid.min_peak_reads` instead of `--min-coverage`), uses `--threads` to
   parallelize anchor categorization, alignment projection, polishing, slippage
