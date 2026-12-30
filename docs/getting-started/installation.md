@@ -1,6 +1,6 @@
 # Installation
 
-MucOneSpan requires Python 3.10 or newer; CI tests Python 3.10–3.14. The default
+MucOneSpan requires Python 3.10 or newer; CI tests Python 3.14. The default
 hybrid engine needs no external tool for FASTQ input (`samtools` for BAM input).
 The deprecated ladder engine (`--engine ladder`) also needs external
 bioinformatics tools and a Clair3 model.

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **CI runs on Python 3.14 only** (`.python-version`), instead of 3.10-3.14. The package
+  still allows Python 3.10 or newer. The failing Codecov upload is removed; the 80%
+  coverage gate stays.
+- **CI efficiency:** a push to `main` skips the unit and safety-sweep jobs when a
+  pull request run already passed them on the identical tree, or when no runtime input
+  changed; the skip fails safe (`scripts/ci_tree_tested.sh`). Pushes are no longer
+  cancelled by later pushes. The uv cache is pruned and shared by all jobs, and
+  changes to one workflow no longer trigger the jobs of the others. The synthetic read
+  helpers of the safety sweeps are faster and produce identical reads.
+
 ## [0.19.0] - 2026-12-28
 
 ### Added

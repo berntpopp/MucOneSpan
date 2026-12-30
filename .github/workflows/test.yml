@@ -9,15 +9,20 @@ on:
 permissions:
   contents: read
 
+# Superseded PR runs are cancelled. Every push completes: the runtime filter below
+# compares a push with the previous one, so a cancelled push would never be tested.
 concurrency:
-  group: test-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: test-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # Python comes from .python-version, the one interpreter CI uses.
   UV_VERSION: '0.11.28'
-  # Part of every uv cache key. setup-uv restores exact keys only, so bumping
-  # this discards cached source builds; it was bumped when pyabpoa switched from
-  # -march=native to the portable SSE4.1 build (pyproject.toml).
+  # Part of every uv cache key. All jobs share one cache, pruned to the
+  # locally built wheels (pyabpoa); PyPI wheels are faster to download than to restore.
+  # setup-uv restores exact keys only, so bumping this discards cached source builds;
+  # it was bumped when pyabpoa switched from -march=native to the portable SSE4.1
+  # build (pyproject.toml).
   UV_CACHE_EPOCH: 'portable-1'
 
 jobs:
@@ -26,18 +31,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
-      runtime: ${{ steps.changes.outputs.runtime }}
+      # Whether the unit tests and safety sweeps must run.
+      runtime: ${{ steps.plan.outputs.runtime }}
       package: ${{ steps.changes.outputs.package }}
       dependencies: ${{ steps.changes.outputs.dependencies }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Filter jobs, not workflow triggers: CI Gate must report on every PR base.
-      # Pushes and manual runs always exercise the complete suite.
+      # Pushes filter only the test jobs (see "Plan test jobs"); manual runs
+      # always exercise the complete suite.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'workflow_dispatch'
         id: changes
         with:
           filters: |
@@ -52,7 +60,7 @@ jobs:
               - 'requirements/**'
               - '.python-version'
               - 'Makefile'
-              - '.github/workflows/**'
+              - '.github/workflows/test.yml'
               - '.github/actions/**'
               - '.pre-commit-config.yaml'
               # Read by tests/unit/test_version_pins.py (pinned to version.py).
@@ -69,7 +77,7 @@ jobs:
               - 'Makefile'
               - 'README.md'
               - 'LICENSE*'
-              - '.github/workflows/**'
+              - '.github/workflows/test.yml'
               - '.github/actions/**'
             dependencies:
               - 'pyproject.toml'
@@ -79,80 +87,74 @@ jobs:
               - '.python-version'
               - 'Makefile'
               - 'src/muc_one_span/version.py'
-              - '.github/workflows/**'
+              - '.github/workflows/test.yml'
               - '.github/actions/**'
+      # Merging an up-to-date PR pushes the tree that its own run already tested. Skip
+      # the test jobs then, but only if that run really ran the sweeps (a filtered run
+      # skipped them). A failed lookup means the tests run.
+      - name: Plan test jobs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME: ${{ github.event_name == 'workflow_dispatch' || steps.changes.outputs.runtime == 'true' }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$RUNTIME" = true ] &&
+            bash scripts/ci_tree_tested.sh "$(git rev-parse 'HEAD^{tree}')"; then
+            RUNTIME=false
+          fi
+          echo "runtime=$RUNTIME" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: '3.10'
           enable-cache: true
           cache-dependency-glob: uv.lock
-          cache-suffix: quality-${{ env.UV_CACHE_EPOCH }}
+          prune-cache: true
+          cache-suffix: ${{ env.UV_CACHE_EPOCH }}
       - run: make quality
 
   test:
-    name: Test Suite (Python ${{ matrix.python }})
+    name: Test Suite
     needs: quality
-    if: github.event_name != 'pull_request' || needs.quality.outputs.runtime == 'true'
+    if: needs.quality.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: ${{ matrix.python }}
           enable-cache: true
           cache-dependency-glob: uv.lock
-          cache-suffix: test-${{ matrix.python }}-${{ env.UV_CACHE_EPOCH }}
-      # Every interpreter runs every unit test except the heavy safety sweeps (their own
-      # job below); coverage is measured on the fastest supported interpreter.
-      - if: matrix.python == '3.14'
-        run: make test-core-cov
-      - if: matrix.python != '3.14'
-        run: make test-core
+          prune-cache: true
+          cache-suffix: ${{ env.UV_CACHE_EPOCH }}
+      # Every unit test except the heavy safety sweeps (their own job below).
+      - run: make test-core-cov
       # A cached or restored -march=native build may only crash on another CPU.
       - name: Verify portable compiled extensions
         run: make portable-check
-      - name: Upload coverage
-        if: matrix.python == '3.14'
-        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: ./coverage.xml
-          flags: unittests
-          fail_ci_if_error: false
 
   # The heavy synthetic safety sweeps (pytest marker safety_sweep: full pipeline runs on
   # synthetic samples; never NEGATIVE on a pathogenic minority, never PATHOGENIC on a
-  # wild type). They run on every interpreter of the unit matrix, on every PR whose
-  # runtime changed and on every push, with 4 xdist workers. Measured on a standard
-  # runner (Python 3.12): 17m43s for the sweeps of 32f732e; the within-run event
-  # sweeps add about 3 minutes (estimate). 45 minutes leaves room for slower
-  # interpreters and runners.
+  # wild type). They run on every PR whose
+  # runtime changed and on every push of an untested tree, with 4 xdist workers. They
+  # took 4-9 minutes in December 2026, and up to 26 minutes before
+  # that; 45 minutes leaves room for slower runners. scripts/ci_tree_tested.sh finds
+  # these jobs by the name "Safety Sweeps".
   safety-sweeps:
-    name: Safety Sweeps (Python ${{ matrix.python }})
+    name: Safety Sweeps
     needs: quality
-    if: github.event_name != 'pull_request' || needs.quality.outputs.runtime == 'true'
+    if: needs.quality.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: ${{ matrix.python }}
           enable-cache: true
           cache-dependency-glob: uv.lock
-          cache-suffix: sweeps-${{ matrix.python }}-${{ env.UV_CACHE_EPOCH }}
+          prune-cache: true
+          cache-suffix: ${{ env.UV_CACHE_EPOCH }}
       - run: make test-sweeps
 
   integration:
@@ -177,10 +179,10 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: '3.10'
           enable-cache: true
           cache-dependency-glob: uv.lock
-          cache-suffix: integration-${{ env.UV_CACHE_EPOCH }}
+          prune-cache: true
+          cache-suffix: ${{ env.UV_CACHE_EPOCH }}
       - name: Verify tools and run integration tests
         shell: bash -el {0}
         run: |
@@ -200,33 +202,28 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: '3.12'
           enable-cache: true
           cache-dependency-glob: uv.lock
-          cache-suffix: package-${{ env.UV_CACHE_EPOCH }}
+          prune-cache: true
+          cache-suffix: ${{ env.UV_CACHE_EPOCH }}
       - run: make build-check
 
   security:
-    name: Dependency Audit (Python ${{ matrix.python }})
+    name: Dependency Audit
     needs: quality
     if: github.event_name != 'pull_request' || needs.quality.outputs.dependencies == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: ${{ matrix.python }}
           enable-cache: true
           cache-dependency-glob: uv.lock
-          cache-suffix: security-${{ matrix.python }}-${{ env.UV_CACHE_EPOCH }}
-      # Python 3.10 audits shipped runtime + extras (--no-default-groups --all-extras);
-      # Python 3.12 audits runtime + extras and full workspace + dev tools (--all-groups --all-extras).
+          prune-cache: true
+          cache-suffix: ${{ env.UV_CACHE_EPOCH }}
+      # Audits the shipped runtime + extras, then the full workspace + dev tools.
       - run: make security-check
 
   gate:
@@ -244,7 +241,8 @@ jobs:
           INTEGRATION: ${{ needs.integration.result }}
           PACKAGE: ${{ needs.package.result }}
           SECURITY: ${{ needs.security.result }}
-          RUNTIME_REQUIRED: ${{ github.event_name != 'pull_request' || needs.quality.outputs.runtime == 'true' }}
+          TESTS_REQUIRED: ${{ needs.quality.outputs.runtime == 'true' }}
+          INTEGRATION_REQUIRED: ${{ github.event_name != 'pull_request' || needs.quality.outputs.runtime == 'true' }}
           PACKAGE_REQUIRED: ${{ github.event_name != 'pull_request' || needs.quality.outputs.package == 'true' }}
           SECURITY_REQUIRED: ${{ github.event_name != 'pull_request' || needs.quality.outputs.dependencies == 'true' }}
         run: |
@@ -256,8 +254,8 @@ jobs:
               test "$2" = skipped || test "$2" = success
             fi
           }
-          check_result "$RUNTIME_REQUIRED" "$TEST"
-          check_result "$RUNTIME_REQUIRED" "$SWEEPS"
-          check_result "$RUNTIME_REQUIRED" "$INTEGRATION"
+          check_result "$TESTS_REQUIRED" "$TEST"
+          check_result "$TESTS_REQUIRED" "$SWEEPS"
+          check_result "$INTEGRATION_REQUIRED" "$INTEGRATION"
           check_result "$PACKAGE_REQUIRED" "$PACKAGE"
           check_result "$SECURITY_REQUIRED" "$SECURITY"

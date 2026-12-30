@@ -9,7 +9,7 @@ it into each assistant's entry file.
 
 ## Environment and commands
 
-Use Python 3.10 or newer and uv. From the repository root:
+Use uv; `.python-version` selects Python 3.14, the interpreter CI uses. From the repository root:
 
 ```bash
 make dev
@@ -57,15 +57,13 @@ RAM to spare, e.g. `make ci-check PYTEST_WORKERS=8`). Tests marked
 `safety_sweep` are the heavy synthetic safety sweeps: full pipeline runs over
 seeds, stutter shapes and depths asserting that a pathogenic minority is never
 NEGATIVE and a wild type never PATHOGENIC. They are about four fifths of the unit
-suite's run time. CI runs them in their own "Safety Sweeps" jobs, one per supported
-Python (3.10-3.14), on every push and on every pull request that changes the
-runtime (45-minute timeout; the sweeps of `32f732e` took 17m43s on a standard
-runner with Python 3.12, and the within-run event sweeps add a few minutes), while
-the five "Test Suite" jobs run everything else (10-minute timeout, 3-5 minutes
-each); the CI Gate requires both. `make test-unit` and `make ci-check` run both
+suite's run time. CI runs them in their own "Safety Sweeps" job on every pull request that changes the runtime and on every
+push whose tree no pull request run has tested (45-minute timeout; 4-9 minutes
+in December 2026), while the "Test Suite" job runs everything else (10-minute
+timeout, 3-5 minutes); the CI Gate requires both. `make test-unit` and `make ci-check` run both
 parts, so no sweep is skipped locally either. Mark a new multi-seed pipeline sweep
 `@pytest.mark.safety_sweep` (a whole module with `pytestmark` only when it holds no
-cheap test) so the Test Suite jobs stay inside their timeout.
+cheap test) so the Test Suite job stays inside its timeout.
 
 For a focused test:
 
@@ -188,14 +186,25 @@ its own dependency set.
 - Each Make target selects its required uv group or extra. A fresh Python 3.10
   unit environment installs 16 distributions, compared with 76 when all tooling
   and documentation dependencies were installed in every job.
-- All five supported Python versions run the unit suite for runtime changes.
-  Python 3.14 alone measures coverage; the other four avoid redundant coverage
-  instrumentation and HTML/XML generation.
+- Every job runs on the one Python in `.python-version` (3.14). The package still
+  allows Python 3.10 or newer: Ruff and mypy check against 3.10, and the container
+  smoke test runs on the Conda environment's Python 3.10, but no CI job runs the unit
+  tests or safety sweeps on another version. After a change that may depend on the
+  version, run for example `UV_PYTHON=3.10 make test-fast`.
 - PR file filters skip unrelated integration, package, dependency-audit, and
   container work. The always-running CI Gate rejects failures and unexpected
-  skips. Branch pushes and manual runs execute all applicable checks.
+  skips. Manual runs execute every check.
+- Merging an up-to-date pull request pushes exactly the tree that its run already
+  tested. `scripts/ci_tree_tested.sh` looks that run up, and the push then skips
+  the unit and safety-sweep jobs. It skips only if the run's safety sweeps all
+  succeeded; a changed tree, a filtered run or a failed lookup runs everything.
+  Pushes that change no runtime input skip the two jobs as well. Quality,
+  integration, package and audit jobs still run on every push, which also keeps the
+  `main` caches warm. New pushes cancel superseded pull request runs only.
 - The solved integration Conda environment is cached by its specification.
-  Python caches depend on `uv.lock`, so a version-only edit does not discard
+  All jobs share one uv cache, pruned to the locally built wheels
+  (17 MB instead of 215 MB on disk), so pull requests do not evict the `main` caches
+  from GitHub's 10 GB quota. Python caches depend on `uv.lock`, so a version-only edit does not discard
   third-party packages. The editable project's metadata cache separately tracks
   `version.py`, keeping the installed version accurate after a bump.
 - The Docker tools layer depends only on the pinned base and Conda inputs. The
