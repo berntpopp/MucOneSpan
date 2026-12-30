@@ -59,15 +59,12 @@ ARTEFACT_WT = ["C"] + ["X"] * 29
 
 def _stutter(seq: str, rng: random.Random, profile: Profile, factor: float) -> str:
     """Each run of >= phase_run_min_len bases loses or gains one base by its length."""
-    out = []
-    for match in re.finditer(r"(.)\1*", seq):
-        run = match.group(0)
-        if len(run) >= rss.S.phase_run_min_len:
-            p_del, p_ins = (min(p * factor, 1 / 2) for p in profile(len(run)))
-            r = rng.random()
-            run = run[:-1] if r < p_del else run + run[0] if r < p_del + p_ins else run
-        out.append(run)
-    return "".join(out)
+
+    def scaled(n: int) -> tuple[float, float]:
+        p_del, p_ins = profile(n)
+        return min(p_del * factor, 1 / 2), min(p_ins * factor, 1 / 2)
+
+    return synth.stutter(seq, rng, rss.S.phase_run_min_len, scaled)
 
 
 def read(template: str, shape: str, rng: random.Random, name: str) -> ReadRecord:

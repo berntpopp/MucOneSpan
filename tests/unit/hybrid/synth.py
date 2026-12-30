@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+import re
+from collections.abc import Callable
 
 from muc_one_span.config import load_repeat_dictionary
 from muc_one_span.hybrid.align import rc
@@ -34,18 +36,45 @@ def allele(inner: list[str]) -> str:
 
 
 def _noisy(seq: str, err: float, rng: random.Random) -> str:
+    # Copies whole error-free stretches: read synthesis dominates the safety sweeps.
+    draw = rng.random
     out = []
-    for base in seq:
-        r = rng.random()
+    start = 0
+    for i in range(len(seq)):
+        r = draw()
+        if r >= err:
+            continue
+        out.append(seq[start:i])
+        start = i + 1
         if r < err / 3:
             continue  # deletion
-        if r < 2 * err / 3:
-            out.append(rng.choice("ACGT"))  # substitution
-            continue
-        out.append(base)
-        if r < err:
-            out.append(rng.choice("ACGT"))  # insertion
+        if r >= 2 * err / 3:
+            out.append(seq[i])  # insertion after the base; otherwise a substitution
+        out.append(rng.choice("ACGT"))
+    out.append(seq[start:])
     return "".join(out)
+
+
+def stutter(
+    seq: str,
+    rng: random.Random,
+    min_run: int,
+    profile: Callable[[int], tuple[float, float]],
+    base: str = ".",
+) -> str:
+    """Each run of >= ``min_run`` bases loses or gains one base; one draw per run.
+
+    ``profile`` maps a run length to its (deletion, insertion) probabilities; ``base``
+    restricts the runs to one base.
+    """
+
+    def one(match: re.Match[str]) -> str:
+        run = match[0]
+        p_del, p_ins = profile(len(run))
+        r = rng.random()
+        return run[:-1] if r < p_del else run + run[0] if r < p_del + p_ins else run
+
+    return re.sub(rf"({base})\1{{{min_run - 1},}}", one, seq)
 
 
 def reads(

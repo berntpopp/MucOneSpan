@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import dataclasses
 import random
-import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -85,15 +84,7 @@ SHAPES: dict[str, dict[str, Profile]] = {
 
 def _stutter(seq: str, rng: random.Random, profile: Profile) -> str:
     """Each run of >= phase_run_min_len bases loses or gains one base by its length."""
-    out = []
-    for match in re.finditer(r"(.)\1*", seq):
-        run = match.group(0)
-        if len(run) >= S.phase_run_min_len:
-            p_del, p_ins = profile(len(run))
-            r = rng.random()
-            run = run[:-1] if r < p_del else run + run[0] if r < p_del + p_ins else run
-        out.append(run)
-    return "".join(out)
+    return synth.stutter(seq, rng, S.phase_run_min_len, profile)
 
 
 def _records(inner: list[str], n: int, seed: int, shape: str) -> list[ReadRecord]:
