@@ -14,7 +14,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import random
-import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -65,14 +64,7 @@ STRAND_ERROR_FRACS = (0.5, 0.7, 1.0)
 
 
 def _stutter(seq: str, rng: random.Random, p_del: float, p_ins: float) -> str:
-    out = []
-    for match in re.finditer(r"(.)\1*", seq):
-        run = match.group(0)
-        if len(run) >= S.phase_run_min_len:
-            r = rng.random()
-            run = run[:-1] if r < p_del else run + run[0] if r < p_del + p_ins else run
-        out.append(run)
-    return "".join(out)
+    return synth.stutter(seq, rng, S.phase_run_min_len, lambda _n: (p_del, p_ins))
 
 
 def _records(inner: list[str] | str, n: int, seed: int) -> list[ReadRecord]:

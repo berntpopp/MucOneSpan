@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import random
-import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -43,14 +42,7 @@ ERR = 0.02
 
 def _stutter(seq: str, rng: random.Random, p_del: float, p_ins: float) -> str:
     """Per-read homopolymer stutter: each run >= hp_event_min_run gains/loses one base."""
-    out = []
-    for match in re.finditer(r"(.)\1*", seq):
-        run = match.group(0)
-        if len(run) >= S.hp_event_min_run:
-            r = rng.random()
-            run = run[:-1] if r < p_del else run + run[0] if r < p_del + p_ins else run
-        out.append(run)
-    return "".join(out)
+    return synth.stutter(seq, rng, S.hp_event_min_run, lambda _n: (p_del, p_ins))
 
 
 def _oriented_mix(

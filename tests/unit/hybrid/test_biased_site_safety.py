@@ -19,7 +19,6 @@ only for strand bias: INCONCLUSIVE with the located reason, never an event.
 from __future__ import annotations
 
 import random
-import re
 from pathlib import Path
 
 import pytest
@@ -57,14 +56,7 @@ CASE_STUTTER = {"+": (0.45, 0.05), "-": (0.05, 0.03)}
 
 
 def _stutter(seq: str, rng: random.Random, p_del: float, p_ins: float) -> str:
-    out = []
-    for match in re.finditer(r"(.)\1*", seq):
-        run = match.group(0)
-        if run[0] == "C" and len(run) >= C7:
-            r = rng.random()
-            run = run[:-1] if r < p_del else run + run[0] if r < p_del + p_ins else run
-        out.append(run)
-    return "".join(out)
+    return synth.stutter(seq, rng, C7, lambda _n: (p_del, p_ins), base="C")
 
 
 def _records(inner: list[str], n: int, seed: int) -> list[ReadRecord]:
